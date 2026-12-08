@@ -1,0 +1,12 @@
+{
+  "name": "bump-club",
+  "private": true,
+  "description": "BUMP CLUB — multiplayer browser party game (monorepo: client + server)",
+  "scripts": {
+    "install:all": "npm --prefix server install && npm --prefix client install",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix server run build && npm --prefix client run build",
+    "test": "npm --prefix server test"
+  }
+}

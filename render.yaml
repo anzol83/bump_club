@@ -1,0 +1,16 @@
+# Render Blueprint — deploys the persistent Socket.IO game server.
+# Render → New → Blueprint → pick this repo. Then set CLIENT_URL to your Vercel URL.
+services:
+  - type: web
+    name: bump-club-server
+    runtime: node
+    rootDir: server
+    plan: free
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CLIENT_URL
+        sync: false # set in the dashboard, e.g. https://bump-club.vercel.app
