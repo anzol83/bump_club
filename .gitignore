@@ -9,3 +9,5 @@ dist/
 .vercel
 e2e/shots/
 __pycache__/
+# Local session data
+server/data/

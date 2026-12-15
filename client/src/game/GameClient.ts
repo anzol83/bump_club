@@ -25,7 +25,8 @@ export interface Insets {
   left: number;
 }
 
-export type ToastKind = 'info' | 'warn' | 'ko';
+import type { ToastKind } from '../services/toasts';
+export type { ToastKind };
 
 interface Ring {
   x: number;
@@ -206,16 +207,19 @@ export class GameClient {
         if (!this.opts.reducedMotion) this.shake = Math.max(this.shake, e.id === this.myId ? 14 : 6);
         sfx.eliminated();
         const name = info?.name ?? 'Someone';
-        const by = e.by ? this.players.get(e.by)?.name : null;
-        const you = e.id === this.myId;
-        const text = you
-          ? by
-            ? `${by} bumped you out`
-            : 'You fell out'
-          : by
-            ? `${by === this.players.get(this.myId)?.name ? 'You' : by} bumped out ${name}`
-            : `${name} is out`;
-        this.opts.onToast(`${text} · ${e.remaining} left`, 'ko');
+        const byName = e.by ? (this.players.get(e.by)?.name ?? 'Someone') : null;
+        const left = `${e.remaining} left`;
+        if (e.by === this.myId) {
+          // Server credited this knockout to us — that is our point.
+          sfx.point();
+          this.opts.onToast(`You bumped out ${name} · +1 point`, 'point');
+        } else if (e.id === this.myId) {
+          this.opts.onToast(byName ? `${byName} bumped you out · ${left}` : `You fell out · ${left}`, 'ko');
+        } else if (e.reason === 'left') {
+          this.opts.onToast(`${name} left · ${left}`, 'ko');
+        } else {
+          this.opts.onToast(byName ? `${byName} bumped out ${name} · ${left}` : `${name} fell out · no point · ${left}`, 'ko');
+        }
         break;
       }
       default:

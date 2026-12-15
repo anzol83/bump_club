@@ -1,36 +1,47 @@
 import { LogOut, Skull, Users } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { GameClient, type Insets, type ToastKind } from '../../game/GameClient';
+import { GameClient, type Insets } from '../../game/GameClient';
 import { InputController } from '../../game/InputController';
 import { gameFeed } from '../../game/SnapshotBuffer';
+import { JOYSTICK_GEOMETRY } from '../../game/joystick';
 import { useReducedMotion } from '../../hooks/useMediaQuery';
+import { useSafeArea } from '../../hooks/useSafeArea';
+import { useSettings } from '../../hooks/useSettings';
 import { useTouchDevice } from '../../hooks/useTouchDevice';
 import { useViewport } from '../../hooks/useViewport';
 import { getSocket } from '../../services/socket';
-import { leaveRoom, useStore } from '../../services/roomStore';
-import { Modal } from '../Modal';
+import { leaveRoom } from '../../services/roomStore';
+import { pushToast } from '../../services/toasts';
 import { Button } from '../Button';
-import { SoundToggle } from '../SoundToggle';
+import { Modal } from '../Modal';
+import { SettingsButton } from '../Settings';
+import { Toasts } from '../Toasts';
 import { ConnectionBanner } from './ConnectionBanner';
-import { ResultsPanel } from './ResultsPanel';
+import { FinalResultsPanel, PausedPanel, RoundResultsPanel } from './SessionPanels';
 import { TouchControls } from './TouchControls';
 import type { RoomState } from '../../types/protocol';
 
 const HUD_HEIGHT = 64;
+const TIPS_KEY = 'bump-club:tips-seen';
 
-interface Toast {
-  id: number;
-  text: string;
-  kind: ToastKind;
+function tipsSeen(): boolean {
+  try {
+    return localStorage.getItem(TIPS_KEY) === '1';
+  } catch {
+    return true;
+  }
 }
 
+/** Everything after the lobby: rounds, between-round results, pause and the final leaderboard. */
 export function GameView({ room, playerId }: { room: RoomState; playerId: string }) {
   const navigate = useNavigate();
-  const results = useStore((s) => s.results);
   const touch = useTouchDevice();
   const reducedMotion = useReducedMotion();
   const { width, height, portrait } = useViewport();
+  const settings = useSettings();
+  const safe = useSafeArea();
+  const stick = JOYSTICK_GEOMETRY[settings.joystickSize];
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const timerRef = useRef<HTMLSpanElement>(null);
@@ -42,28 +53,29 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
   const clientRef = useRef<GameClient | null>(null);
   const inputRef = useRef<InputController | null>(null);
 
-  const [toasts, setToasts] = useState<Toast[]>([]);
-  const [out, setOut] = useState(false);
+  const [out, setOut] = useState<null | { by: string | null }>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
-  const toastId = useRef(0);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // First round on this device: a short controls + scoring tip during the countdown.
+  const [showTips, setShowTips] = useState(() => !tipsSeen());
 
-  // Reserve screen space for touch controls so they never cover the arena.
+  const inRound = room.phase === 'countdown' || room.phase === 'playing';
+  const s = room.session;
+  const myPoints = s.standings.find((r) => r.id === playerId)?.points ?? 0;
+
+  // Reserve screen space for touch controls so they never cover the arena. The reserved band grows
+  // with the chosen joystick size (and the notch / home indicator), so the stick always fits inside it.
   const insets: Insets = useMemo(() => {
-    if (touch && portrait) return { top: HUD_HEIGHT, right: 8, bottom: Math.round(Math.max(200, height * 0.3)), left: 8 };
+    const need = stick.ring + 24;
+    if (touch && portrait) return { top: HUD_HEIGHT, right: 8, bottom: Math.round(Math.max(200, height * 0.3, need + safe.bottom)), left: 8 };
     if (touch && !portrait) {
-      const side = Math.round(Math.min(240, Math.max(150, width * 0.22)));
-      return { top: 52, right: side, bottom: 8, left: side };
+      const side = Math.round(Math.max(Math.min(240, Math.max(150, width * 0.22)), need + safe.left));
+      return { top: 52, right: Math.max(side, 150 + safe.right), bottom: 8, left: side };
     }
     return { top: HUD_HEIGHT, right: 16, bottom: 44, left: 16 };
-  }, [touch, portrait, width, height]);
+  }, [touch, portrait, width, height, stick.ring, safe.bottom, safe.left, safe.right]);
 
-  const pushToast = useCallback((text: string, kind: ToastKind) => {
-    const id = ++toastId.current;
-    setToasts((t) => [...t.slice(-2), { id, text, kind }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 2600);
-  }, []);
-
-  // Create the canvas client + input once per match.
+  // Create the canvas client + input once per round.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -76,9 +88,9 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
     clientRef.current = client;
     const input = new InputController(getSocket(), () => client.localDashFeedback());
     inputRef.current = input;
-    setOut(false);
+    setOut(null);
     const unsub = gameFeed.onEvent((e) => {
-      if (e.type === 'eliminated' && e.id === playerId) setOut(true);
+      if (e.type === 'eliminated' && e.id === playerId) setOut({ by: e.by });
     });
     return () => {
       unsub();
@@ -88,26 +100,54 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
       inputRef.current = null;
     };
     // The dash element differs between touch and desktop layouts, so rebuild when that changes.
-  }, [playerId, room.matchNumber, reducedMotion, pushToast, touch]);
+  }, [playerId, room.matchNumber, reducedMotion, touch]);
 
   useEffect(() => {
-    clientRef.current?.setPlayers(room.players);
-  }, [room.players, room.matchNumber, touch]);
+    clientRef.current?.setPlayers([...room.players, ...s.standings]);
+  }, [room.players, s.standings, room.matchNumber, touch]);
 
   useEffect(() => {
     clientRef.current?.setInsets(insets);
   }, [insets, touch]);
 
   useEffect(() => {
-    inputRef.current?.setEnabled(room.phase !== 'results' && !confirmLeave);
-  }, [room.phase, confirmLeave]);
+    inputRef.current?.setEnabled(inRound && !confirmLeave && !settingsOpen);
+  }, [inRound, confirmLeave, settingsOpen]);
+
+  // Hide the first-round tips once the round is under way, and remember they were seen.
+  useEffect(() => {
+    if (!showTips || room.phase === 'countdown') return;
+    if (room.phase === 'playing') {
+      const t = setTimeout(() => setShowTips(false), 2500);
+      try {
+        localStorage.setItem(TIPS_KEY, '1');
+      } catch {
+        /* ignore */
+      }
+      return () => clearTimeout(t);
+    }
+    setShowTips(false);
+  }, [room.phase, showTips]);
+
+  // After a menu closes mid-round, hand the keyboard back to the game: otherwise focus returns to the
+  // HUD button and the next SPACE (dash) would press that button instead of dashing.
+  const menuWasOpen = useRef(false);
+  useEffect(() => {
+    const open = settingsOpen || confirmLeave;
+    if (menuWasOpen.current && !open) {
+      const el = document.activeElement as HTMLElement | null;
+      if (el && el !== document.body && !el.closest('[role="dialog"]')) el.blur();
+    }
+    menuWasOpen.current = open;
+  }, [settingsOpen, confirmLeave]);
 
   const leave = () => {
     leaveRoom();
     navigate('/');
   };
 
-  const meInRoster = room.players.find((p) => p.id === playerId);
+  const outBy = out?.by ? (room.players.find((p) => p.id === out.by)?.name ?? 'Someone') : null;
+  const chip = 'rounded-md bg-surface/85 px-2.5 py-1.5 font-mono text-xs font-bold tabular sm:text-sm';
 
   return (
     <div className="game-surface bg-bg" onContextMenu={(e) => e.preventDefault()}>
@@ -117,26 +157,31 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
       </div>
 
       {/* HUD */}
-      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between px-3 pt-[max(0.5rem,env(safe-area-inset-top))] sm:px-5" style={{ height: insets.top }}>
-        <div className="pointer-events-auto flex items-center gap-2">
-          <div className="flex items-center gap-2 rounded-full border border-line bg-surface/80 px-3.5 py-2 text-sm font-bold" title="Players remaining">
-            <Users size={15} className="text-muted" aria-hidden="true" />
-            <span ref={aliveRef} className="font-mono tabular" aria-label="Players remaining">
+      <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-center justify-between gap-2 px-2.5 pt-[max(0.5rem,env(safe-area-inset-top))] sm:px-5" style={{ height: insets.top }}>
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className={`${chip} tracking-[0.08em] text-ink`} data-testid="round-chip" aria-label={`Round ${Math.max(1, s.round)} of ${s.rounds}`}>
+            <span className="text-muted">R</span> {Math.max(1, s.round)}/{s.rounds}
+          </span>
+          <span className={`${chip} flex items-center gap-1.5`} title="Players still in">
+            <Users size={13} className="text-muted" aria-hidden="true" />
+            <span ref={aliveRef} aria-label="Players remaining">
               –
             </span>
-          </div>
-          <span ref={modeRef} className="rounded-full border border-line bg-surface/80 px-2.5 py-2 font-mono text-[11px] font-bold tracking-[0.12em] text-accent" aria-label="Match mode">
-            {/* filled in by the game loop from the server snapshot */}
+          </span>
+          <span ref={modeRef} className={`${chip} hidden text-accent sm:inline`} aria-label="Match mode">
             ···
           </span>
-          <span className="hidden font-mono text-xs tracking-[0.18em] text-muted sm:inline">{room.code}</span>
         </div>
-        <div className="rounded-full border border-line bg-surface/80 px-4 py-2 font-mono text-sm font-bold tabular">
+        <span className={`${chip} text-ink`}>
           <span ref={timerRef}>0:00</span>
-        </div>
+        </span>
         <div className="pointer-events-auto flex items-center gap-1">
-          <SoundToggle className="bg-surface/80" />
-          <button type="button" onClick={() => setConfirmLeave(true)} aria-label="Leave match" className="grid size-10 place-items-center rounded-full bg-surface/80 text-muted hover:text-ink">
+          <span className={`${chip} text-accent`} data-testid="my-points" aria-label={`Your session points: ${myPoints}`}>
+            {myPoints}
+            <span className="ml-1 text-muted">PTS</span>
+          </span>
+          <SettingsButton className="bg-surface/85" onOpenChange={setSettingsOpen} />
+          <button type="button" onClick={() => setConfirmLeave(true)} aria-label="Leave session" className="grid size-10 place-items-center rounded-full bg-surface/85 text-muted hover:text-ink">
             <LogOut size={17} />
           </button>
         </div>
@@ -144,37 +189,42 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
 
       {/* Countdown overlay, centred on the arena */}
       <div className="pointer-events-none absolute z-10 flex items-center justify-center" style={{ top: insets.top, right: insets.right, bottom: insets.bottom, left: insets.left }}>
-        <div ref={countdownRef} data-visible="false" aria-live="assertive" className="countdown text-[clamp(4rem,16vmin,9rem)] leading-none font-black tracking-[-0.04em] text-accent drop-shadow-[0_6px_30px_rgba(0,0,0,0.6)]" />
+        <div ref={countdownRef} data-visible="false" aria-live="assertive" className="countdown text-[clamp(4rem,16vmin,9rem)] leading-none font-black tracking-[-0.04em] text-accent" />
       </div>
 
-      {/* Toasts */}
-      <div className="pointer-events-none absolute inset-x-0 z-20 flex flex-col items-center gap-2 px-4" style={{ top: insets.top + 4 }} aria-live="polite">
-        {toasts.map((t) => (
-          <p
-            key={t.id}
-            className={`animate-pop rounded-full border px-4 py-1.5 text-xs font-bold tracking-[0.04em] shadow-lg sm:text-sm ${
-              t.kind === 'warn' ? 'border-danger/50 bg-danger text-bg' : t.kind === 'ko' ? 'border-line bg-surface/95 text-ink' : 'border-line bg-surface/95 text-muted'
-            }`}
-          >
-            {t.text}
-          </p>
-        ))}
-      </div>
+      {/* While a results sheet is up, notices sit over the (idle) HUD so they never cover the sheet. */}
+      <Toasts className="absolute inset-x-0" style={{ top: inRound ? insets.top + 4 : 'max(0.5rem, env(safe-area-inset-top))' }} />
+
+      {showTips && inRound && !out && (
+        <div className="pointer-events-none absolute inset-x-0 z-20 flex justify-center px-4" style={{ bottom: insets.bottom + 12 }}>
+          <div data-testid="first-tips" className="max-w-sm rounded-lg bg-surface/95 px-4 py-3 text-center text-xs leading-relaxed text-muted shadow-lg animate-rise sm:text-sm">
+            <p className="font-bold text-ink">{touch ? 'Drag on the left to move · tap BUMP to dash' : 'WASD / arrows to move · SPACE to dash'}</p>
+            <p className="mt-1">Dash into people to knock them out. Last one in gets +3, second +2, every knockout +1.</p>
+          </div>
+        </div>
+      )}
 
       {out && room.phase === 'playing' && (
-        <div className="pointer-events-none absolute inset-x-0 z-20 flex justify-center px-4" style={{ bottom: touch ? insets.bottom + 8 : insets.bottom + 8 }}>
-          <p className="flex items-center gap-2 rounded-full border border-line bg-surface/95 px-4 py-2 text-sm font-semibold text-muted animate-rise">
-            <Skull size={15} className="text-danger" aria-hidden="true" /> You're out — watching the rest of the match
+        <div className="pointer-events-none absolute inset-x-0 z-20 flex justify-center px-4" style={{ bottom: insets.bottom + 8 }}>
+          <p role="status" className="flex items-center gap-2 rounded-lg bg-surface/95 px-4 py-2 text-sm font-semibold text-muted animate-rise">
+            <Skull size={15} className="shrink-0 text-danger" aria-hidden="true" />
+            <span>
+              <span className="text-ink">{outBy ? `${outBy} bumped you out` : "You're out"}</span> — watching the rest of the round
+            </span>
           </p>
         </div>
       )}
 
       {touch ? (
         !out &&
-        room.phase !== 'results' && (
+        inRound && (
           <TouchControls
             layout={portrait ? 'portrait' : 'landscape'}
             insets={insets}
+            safe={safe}
+            size={settings.joystickSize}
+            geometry={stick}
+            opacity={settings.joystickOpacity}
             dashRef={dashRef}
             onMove={(x, y) => inputRef.current?.setJoystick(x, y)}
             onDash={() => inputRef.current?.dash()}
@@ -194,14 +244,16 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
         </div>
       )}
 
-      {room.phase === 'results' && results && <ResultsPanel results={results} room={room} playerId={playerId} />}
+      {room.phase === 'round_results' && <RoundResultsPanel room={room} playerId={playerId} />}
+      {room.phase === 'paused' && <PausedPanel room={room} playerId={playerId} />}
+      {room.phase === 'results' && <FinalResultsPanel room={room} playerId={playerId} />}
 
       {confirmLeave && (
-        <Modal title="Leave the match?" onClose={() => setConfirmLeave(false)}>
-          <p className="text-sm text-muted">{meInRoster && !out ? 'You will be eliminated and removed from the room.' : 'You will leave the room.'}</p>
+        <Modal title="Leave the session?" onClose={() => setConfirmLeave(false)}>
+          <p className="text-sm text-muted">Your points stay on the leaderboard, but you can't rejoin this session.</p>
           <div className="mt-6 flex flex-col gap-2 sm:flex-row-reverse">
             <Button variant="danger" onClick={leave}>
-              Leave match
+              Leave
             </Button>
             <Button variant="secondary" onClick={() => setConfirmLeave(false)}>
               Keep playing

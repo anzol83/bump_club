@@ -3,7 +3,7 @@ import { ROOM_CODE_ALPHABET, ROOM_CODE_LENGTH } from '../rooms/RoomManager';
 const NAME_RE = /^[\p{L}\p{N} _.'!?-]{1,16}$/u;
 const CODE_RE = new RegExp(`^[${ROOM_CODE_ALPHABET}]{${ROOM_CODE_LENGTH}}$`);
 const ID_RE = /^[A-Za-z0-9_-]{4,32}$/;
-const TOKEN_RE = /^[A-Za-z0-9_-]{16,64}$/;
+const TOKEN_RE = /^[A-Za-z0-9_-]{24,64}$/;
 
 export function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);

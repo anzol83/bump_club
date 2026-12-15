@@ -3,7 +3,7 @@ import math, os, sys, time, json
 from playwright.sync_api import sync_playwright
 
 BASE = os.environ.get("BASE", "http://localhost:4173")
-OUT = "/home/claude/e2e/shots"
+OUT = os.environ.get("SHOTS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "shots"))
 os.makedirs(OUT, exist_ok=True)
 errors = []
 results = []
@@ -12,9 +12,18 @@ def check(label, cond, extra=""):
     results.append((label, bool(cond)))
     print(("  ✓ " if cond else "  ✗ ") + label + ("" if cond else f"  {extra}"))
 
+# Vercel Analytics only exists on Vercel; locally its script 404s. That is expected, not an app error.
+IGNORED_404 = ("/_vercel/insights/",)
+bad_responses = []
+
 def watch(page, name):
-    page.on("console", lambda m: m.type == "error" and errors.append(f"{name}: {m.text}"))
+    page.on("response", lambda r: r.status >= 400 and not any(k in r.url for k in IGNORED_404) and bad_responses.append(f"{name}: {r.status} {r.url}"))
+    # Failed requests are checked by URL above (so the expected analytics 404 can be told apart).
+    page.on("console", lambda m: m.type == "error" and not m.text.startswith("Failed to load resource") and errors.append(f"{name}: {m.text}"))
     page.on("pageerror", lambda e: errors.append(f"{name}: PAGEERROR {e}"))
+
+def room(page):
+    return page.evaluate("() => window.__bumpclub.room()")
 
 def snap(page):
     return page.evaluate("() => window.__bumpclub.snapshot()")
@@ -78,10 +87,10 @@ with sync_playwright() as pw:
 
     print("\n1v1 duel (2 players)")
     p2.get_by_role("button", name="I'm ready").click()
-    host.wait_for_function("() => document.body.innerText.includes('start a 1v1')", timeout=5000)
-    check("lobby offers a 1v1 with exactly 2 players", host.get_by_role("button", name="Start 1v1").is_enabled())
+    host.wait_for_function("() => document.body.innerText.includes('Everyone is ready')", timeout=5000)
+    check("host can start a session with exactly 2 players", host.get_by_role("button", name="Start").is_enabled())
     host.screenshot(path=f"{OUT}/04a_lobby_1v1_ready.png")
-    host.get_by_role("button", name="Start 1v1").click()
+    host.get_by_role("button", name="Start").click()
     for pg in (host, p2):
         pg.wait_for_selector("canvas[aria-label='Game arena']", timeout=5000)
     host.wait_for_function("() => window.__bumpclub.snapshot()?.ph === 'playing'", timeout=6000)
@@ -106,22 +115,31 @@ with sync_playwright() as pw:
     # host ring-outs by walking off the edge
     for _ in range(60):
         m = me(host)
-        if not m or not m["e"]: break
+        if not m or not m["e"] or room(host)["phase"] != "playing": break  # already knocked out by the dash
         for k in "wasd": host.keyboard.up(k)
         for k in ["d" if m["x"] > 0 else "a", "s" if m["y"] > 0 else "w"]: host.keyboard.down(k)
         time.sleep(0.1)
     for k in "wasd": host.keyboard.up(k)
     for pg in (host, p2):
-        pg.wait_for_selector("text=Match over", timeout=6000)
-    duel_winner_is_bob = p2.get_by_text("You win!").count() > 0
+        pg.get_by_test_id("round-results").wait_for(timeout=6000)
+    duel_winner_is_bob = p2.get_by_text("You win the round").count() > 0
     w_page, l_page, w_name = (p2, host, "Bob") if duel_winner_is_bob else (host, p2, "Hostess")
-    check(f"1v1 results: {w_name} wins on both screens, labelled 1v1", w_page.get_by_text("You win!").is_visible() and l_page.get_by_text(f"{w_name} wins").is_visible() and "1V1" in host.inner_text("body").upper())
+    check(f"1v1 round results: {w_name} wins on both screens", w_page.get_by_text("You win the round").is_visible() and l_page.get_by_text(f"{w_name} wins the round").is_visible())
     time.sleep(0.4)
     p2.screenshot(path=f"{OUT}/04c_duel_results.png")
-    host.get_by_role("button", name="Play again").click()
-    for pg in (host, p2):
-        pg.wait_for_selector("text=Copy invite link", timeout=5000)
-    check("1v1 rematch returns both to the lobby", True)
+    # Bob leaves the session → only the host is left → the session ends early → new session.
+    p2.get_by_role("button", name="Leave session").click()
+    p2.get_by_role("dialog").get_by_role("button", name="Leave", exact=True).click()
+    p2.wait_for_url(BASE + "/", timeout=5000)
+    host.get_by_test_id("final-results").wait_for(timeout=6000)
+    check("session ends early when only one player is left", "Ended early" in host.get_by_test_id("final-results").inner_text())
+    host.get_by_role("button", name="New session").click()
+    host.wait_for_selector("text=Copy invite link", timeout=5000)
+    p2.goto(f"{BASE}/room/{code}")
+    p2.get_by_label("Your name").fill("Bob")
+    p2.get_by_role("button", name="Join room").click()
+    p2.wait_for_selector("text=I'm ready", timeout=5000)
+    check("new session lobby; the player who left can join again", True)
 
     # mobile players join via invite link
     for page, name in ((p3, "Iris"), (p4, "Pax")):
@@ -148,9 +166,9 @@ with sync_playwright() as pw:
 
     p2.get_by_role("button", name="I'm ready").click()
     p3.get_by_role("button", name="I'm ready").click()
-    host.wait_for_function("() => document.body.innerText.includes('1 player not ready')")
+    host.wait_for_function("() => document.body.innerText.includes('1 not ready')")
     p3.screenshot(path=f"{OUT}/04_lobby_mobile.png", full_page=True)
-    host.get_by_role("button", name="Start match").click()
+    host.get_by_role("button", name="Start").click()
     host.wait_for_selector("text=Start without everyone ready?")
     check("host gets confirm when someone isn't ready", True)
     host.screenshot(path=f"{OUT}/05_confirm_start.png")
@@ -274,39 +292,42 @@ with sync_playwright() as pw:
 
     print("\nResults")
     for pg in (host, p2, p3, p4):
-        pg.wait_for_selector("text=Match over", timeout=6000)
-    check("results appear for all 4 players", True)
+        pg.get_by_test_id("round-results").wait_for(timeout=6000)
+    check("round results appear for all 4 players", True)
     final = host.evaluate("() => window.__bumpclub.snapshot()")
     alive_ids = [p["i"] for p in final["p"] if p["e"]]
     pages = {my_id(pg): (pg, n) for pg, n in ((host, "Hostess"), (p2, "Bob"), (p3, "Iris"), (p4, "Pax"))}
     if alive_ids and alive_ids[0] in pages: winner_page, winner_name = pages[alive_ids[0]]
-    check("others see winner name", all(pg.get_by_text(f"{winner_name} wins").is_visible() for pg, _ in pages.values() if pg is not winner_page))
-    check("4-player results labelled free-for-all (no 1v1 tag)", "1V1" not in host.inner_text("body").upper())
-    check("non-host sees waiting for host", p3.get_by_role("button", name="Waiting for host…").is_visible())
-    check(f"winner ({winner_name}) sees 'You win!' (confirmed from final snapshot)", winner_page.get_by_text("You win!").is_visible())
+    check("others see the round winner", all(pg.get_by_text(f"{winner_name} wins the round").is_visible() for pg, _ in pages.values() if pg is not winner_page))
+    check("4-player round ran as free-for-all", final["m"] == "ffa")
+    check("phone sees the next-round countdown", "Next round in" in p3.get_by_test_id("next-round").inner_text())
+    check(f"winner ({winner_name}) sees 'You win the round' (confirmed from final snapshot)", winner_page.get_by_text("You win the round").is_visible())
     time.sleep(0.5)
     host.screenshot(path=f"{OUT}/12_results_desktop.png")
     p3.screenshot(path=f"{OUT}/13_results_mobile.png")
 
-    host.get_by_role("button", name="Play again").click()
-    for pg in (host, p2, p3, p4):
-        pg.wait_for_selector("text=Copy invite link", timeout=5000)
-    check("PLAY AGAIN returns all players to the lobby", True)
+    host.wait_for_function("() => window.__bumpclub.room().session.round === 2 && window.__bumpclub.room().phase !== 'round_results'", timeout=8000)
+    check("round 2 starts by itself (no host click)", "2/10" in host.get_by_test_id("round-chip").inner_text())
 
     print("\nDisconnects")
+    pax_id = my_id(p4)
     p4.close()
-    host.wait_for_function("() => !document.body.innerText.includes('Pax')", timeout=8000)
-    check("closed tab removed from lobby", True)
-    # refresh keeps seat
+    host.wait_for_function(f"() => window.__bumpclub.room().players.some(p => p.id === '{pax_id}' && !p.connected)", timeout=8000)
+    check("closed tab: seat held (shown offline), not removed", any(p["id"] == pax_id for p in room(host)["players"]))
+    # refresh keeps seat mid-session
+    pts_before = next(s["points"] for s in room(host)["session"]["standings"] if s["name"] == "Bob")
     p2.reload()
-    p2.wait_for_selector("text=Copy invite link", timeout=8000)
-    check("refreshing keeps your seat (session resume)", "Bob" in host.inner_text("body") and "Bob" in p2.inner_text("body"))
+    p2.wait_for_selector("canvas[aria-label='Game arena']", timeout=8000)
+    p2.wait_for_function("() => !!window.__bumpclub.room()", timeout=5000)
+    check("refreshing mid-session keeps your seat and points", next(s["points"] for s in room(p2)["session"]["standings"] if s["name"] == "Bob") == pts_before and len(room(host)["players"]) == 4)
     # host leaves → transfer
-    host.get_by_role("button", name="Leave").click()
+    host.get_by_role("button", name="Leave session").click()
+    host.get_by_role("dialog").get_by_role("button", name="Leave", exact=True).click()
     host.wait_for_url(BASE + "/")
-    p2.get_by_role("button", name="Start 1v1").wait_for(timeout=5000)
-    check("host role transfers when host leaves", p2.get_by_role("button", name="Start 1v1").count() + p2.get_by_role("button", name="1/2 players").count() + p2.get_by_role("button", name="Start match").count() > 0)
-    p2.screenshot(path=f"{OUT}/14_lobby_after_host_left.png")
+    p2.wait_for_function("() => { const r = window.__bumpclub.room(); return r && r.players.every(p => p.name !== 'Hostess') }", timeout=5000)
+    r2 = room(p2)
+    check("host role transfers when host leaves", r2["hostId"] and r2["hostId"] != "" and any(p["id"] == r2["hostId"] and p["connected"] for p in r2["players"]))
+    p2.screenshot(path=f"{OUT}/14_after_host_left.png")
 
     # 404 route
     host.goto(BASE + "/room/bad")
@@ -315,7 +336,8 @@ with sync_playwright() as pw:
 
     browser.close()
 
-print("\nConsole errors:", json.dumps(errors, indent=1) if errors else "none")
+errors.extend(bad_responses)
+print("\nConsole errors / failed requests:", json.dumps(errors, indent=1) if errors else "none")
 ok = sum(1 for _, c in results if c)
 print(f"\n{ok} passed, {len(results) - ok} failed")
 sys.exit(0 if ok == len(results) and not errors else 1)

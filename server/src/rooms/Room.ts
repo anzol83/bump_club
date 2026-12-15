@@ -1,18 +1,23 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { GameEngine } from '../game/GameEngine';
-import { BROADCAST_EVERY, LOBBY_DISCONNECT_GRACE_MS, MAX_PLAYERS, PLAYER_COLORS, PLAYER_SHAPES } from '../game/constants';
+import { BROADCAST_EVERY, MAX_PLAYERS, PLAYER_COLORS, PLAYER_SHAPES } from '../game/constants';
+import { Session, type SessionJSON } from '../session/Session';
 import type { IO } from '../types/io';
-import type {
-  MatchResults,
-  PlayerShape,
-  PublicPlayer,
-  RoomPhase,
-  RoomState,
-} from '../types/protocol';
+import type { MatchResults, PlayerShape, PublicPlayer, RoomNotice, RoomPhase, RoomState } from '../types/protocol';
+
+/** Timing knobs (from config; tests shorten them). */
+export interface RoomTimings {
+  roundResultsMs: number;
+  countdownMs: number;
+  reconnectGraceMs: number;
+  hostHandoffMs: number;
+  afkAfterMs: number;
+}
 
 export interface Member {
   id: string;
-  token: string;
+  /** SHA-256 of the seat token. The raw token is only ever sent to its owner. */
+  tokenHash: string;
   name: string;
   color: string;
   shape: PlayerShape;
@@ -21,37 +26,103 @@ export interface Member {
   connected: boolean;
   ready: boolean;
   joinedAt: number;
-  removeTimer: NodeJS.Timeout | null;
+  /** Seat reservation after a disconnect. */
+  seatTimer: NodeJS.Timeout | null;
+  seatExpiresAt: number | null;
+  /** Last meaningful input (movement, dash, lobby action). Drives AFK. */
+  lastInputAt: number;
+  afk: boolean;
 }
 
 export type RoomError =
   | 'Room is full'
-  | 'Match already in progress'
+  | 'Session in progress — wait for it to finish'
   | 'That name is already taken in this room'
   | 'Only the host can do that'
   | 'Not enough players'
   | 'Not everyone is ready'
+  | 'Choose 10, 20 or 30 rounds'
+  | 'The session has already started'
+  | 'The session is not over yet'
   | 'Invalid session';
 
+interface MemberJSON {
+  id: string;
+  tokenHash: string;
+  name: string;
+  color: string;
+  shape: PlayerShape;
+  slot: number;
+  ready: boolean;
+  joinedAt: number;
+  lastInputAt: number;
+  afk: boolean;
+}
+
+export interface RoomJSON {
+  v: 2;
+  code: string;
+  phase: RoomPhase;
+  hostId: string;
+  originalHostId: string | null;
+  matchNumber: number;
+  minPlayers: number;
+  session: SessionJSON;
+  members: MemberJSON[];
+  lastActivity: number;
+}
+
+const hashToken = (t: string) => createHash('sha256').update(t).digest('hex');
+
+function tokenMatches(token: string, hash: string): boolean {
+  const a = Buffer.from(hashToken(token), 'hex');
+  const b = Buffer.from(hash, 'hex');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/**
+ * A room and its session state machine.
+ *
+ *   lobby ──start──▶ countdown ─▶ playing ─▶ round_results ──(5 s)──▶ countdown … ─▶ results
+ *                                               │  ▲
+ *                                   <2 connected ▼  │ someone reconnects
+ *                                               paused
+ *
+ * Every transition is guarded by the current phase, and there is at most one transition timer.
+ */
 export class Room {
   readonly members = new Map<string, Member>();
   phase: RoomPhase = 'lobby';
   hostId = '';
+  /** Set while the real host is away and someone else may be acting host. */
+  originalHostId: string | null = null;
   engine: GameEngine | null = null;
   results: MatchResults | null = null;
   matchNumber = 0;
+  session = new Session();
+  nextRoundAt: number | null = null;
   lastActivity = Date.now();
   /** When the room last had zero connected members (for cleanup). */
   emptySince: number | null = null;
+  /** Called after any state change worth persisting. */
+  onChange: () => void = () => {};
+
   private tickCount = 0;
+  private transitionTimer: NodeJS.Timeout | null = null;
+  private hostTimer: NodeJS.Timeout | null = null;
+  /** Round number currently being played, or null. Guards against double-scoring. */
+  private roundInProgress: number | null = null;
+  /** Member currently being removed (so round-end logic can count who is really left). */
+  private leavingId: string | null = null;
 
   constructor(
     readonly code: string,
     private readonly io: IO,
     readonly minPlayers: number,
+    private readonly t: RoomTimings,
   ) {}
 
-  // ---------- membership ----------
+  // ---------------------------------------------------------------- membership
 
   get size(): number {
     return this.members.size;
@@ -63,8 +134,13 @@ export class Room {
     return n;
   }
 
-  addMember(name: string, socketId: string): Member | RoomError {
-    if (this.phase !== 'lobby') return 'Match already in progress';
+  private connected(): Member[] {
+    return [...this.members.values()].filter((m) => m.connected).sort((a, b) => a.slot - b.slot);
+  }
+
+  /** Returns the member plus the raw token (shown to the joiner once, stored only as a hash). */
+  addMember(name: string, socketId: string): { member: Member; token: string } | RoomError {
+    if (this.phase !== 'lobby') return 'Session in progress — wait for it to finish';
     if (this.members.size >= MAX_PLAYERS) return 'Room is full';
     const lower = name.toLocaleLowerCase();
     for (const m of this.members.values()) {
@@ -75,9 +151,11 @@ export class Room {
     let slot = 0;
     while (usedSlots.has(slot)) slot++;
 
+    const token = randomBytes(24).toString('base64url');
+    const now = Date.now();
     const member: Member = {
       id: randomBytes(6).toString('base64url'),
-      token: randomBytes(18).toString('base64url'),
+      tokenHash: hashToken(token),
       name,
       color: PLAYER_COLORS[slot % PLAYER_COLORS.length],
       shape: PLAYER_SHAPES[slot % PLAYER_SHAPES.length],
@@ -85,183 +163,378 @@ export class Room {
       socketId,
       connected: true,
       ready: false,
-      joinedAt: Date.now(),
-      removeTimer: null,
+      joinedAt: now,
+      seatTimer: null,
+      seatExpiresAt: null,
+      lastInputAt: now,
+      afk: false,
     };
     this.members.set(member.id, member);
     if (!this.hostId || !this.members.has(this.hostId)) this.hostId = member.id;
     if (member.id === this.hostId) member.ready = true;
+    this.emptySince = null;
     this.touch();
     this.broadcastState();
-    return member;
+    return { member, token };
   }
 
-  /** Re-attach a socket to an existing member (page refresh, brief network drop). */
+  /** Re-attach a socket to an existing seat (page refresh, network drop, server restart). */
   resume(playerId: string, token: string, socketId: string): Member | RoomError {
     const m = this.members.get(playerId);
-    if (!m || m.token !== token) return 'Invalid session';
-    if (m.removeTimer) {
-      clearTimeout(m.removeTimer);
-      m.removeTimer = null;
-    }
+    if (!m || !tokenMatches(token, m.tokenHash)) return 'Invalid session';
+    const wasAway = !m.connected;
+    if (m.seatTimer) clearTimeout(m.seatTimer);
+    m.seatTimer = null;
+    m.seatExpiresAt = null;
     m.socketId = socketId;
     m.connected = true;
     this.engine?.setConnected(m.id, true, Date.now());
     this.emptySince = null;
+    if (wasAway) this.notice({ type: 'reconnected', id: m.id, name: m.name });
+
+    if (this.originalHostId === m.id) {
+      // The real host is back: they take control again.
+      this.clearHostTimer();
+      const changed = this.hostId !== m.id;
+      this.hostId = m.id;
+      this.originalHostId = null;
+      m.ready = true;
+      if (changed) this.notice({ type: 'host', id: m.id, name: m.name, acting: false });
+    } else if (!this.memberConnected(this.hostId) && !this.hostTimer) {
+      // Host is away and their recovery window already ran out with nobody to hand over to.
+      this.assignActingHost();
+    }
+
+    if (this.phase === 'paused' && this.eligibleForNextRound().length >= 2) this.resumeFromPause();
     this.touch();
     this.broadcastState();
     return m;
   }
 
+  /** Socket dropped. Keep the seat (and score) for the reconnect window; never treat it as leaving. */
   handleDisconnect(playerId: string, socketId: string): void {
     const m = this.members.get(playerId);
-    if (!m || m.socketId !== socketId) return; // stale socket — member already resumed elsewhere
+    if (!m || m.socketId !== socketId) return; // stale socket — this seat already resumed elsewhere
+    const now = Date.now();
     m.connected = false;
     m.socketId = null;
+    m.afk = false; // disconnected is its own state, never shown as AFK
+    m.seatExpiresAt = now + this.t.reconnectGraceMs;
+    if (m.seatTimer) clearTimeout(m.seatTimer);
+    m.seatTimer = setTimeout(() => this.removeMember(m.id, 'seat_expired'), this.t.reconnectGraceMs);
+    this.engine?.setConnected(m.id, false, now);
+    this.notice({ type: 'disconnected', id: m.id, name: m.name });
 
-    if (this.phase === 'countdown' || this.phase === 'playing') {
-      // Keep them in the match; the engine eliminates them after its grace period.
-      this.engine?.setConnected(m.id, false, Date.now());
-    } else {
-      // Lobby/results: drop them after a short grace so a page refresh can reclaim the seat.
-      m.removeTimer = setTimeout(() => this.removeMember(m.id), LOBBY_DISCONNECT_GRACE_MS);
-    }
-
-    if (this.hostId === m.id) this.transferHost();
-    if (this.connectedCount() === 0) this.emptySince = Date.now();
+    if (this.hostId === m.id) this.startHostRecovery(m.id);
+    if (this.connectedCount() === 0) this.emptySince = now;
     this.broadcastState();
   }
 
-  /** Voluntary leave or timed-out disconnect. */
-  removeMember(playerId: string): void {
+  /** Voluntary leave, or the reconnect window ran out. The seat is gone; session points stay on the board. */
+  removeMember(playerId: string, why: 'left' | 'seat_expired' = 'left'): void {
     const m = this.members.get(playerId);
     if (!m) return;
-    if (m.removeTimer) clearTimeout(m.removeTimer);
-    if (this.engine && (this.phase === 'countdown' || this.phase === 'playing')) {
-      this.engine.forfeit(m.id);
-    }
+    if (m.seatTimer) clearTimeout(m.seatTimer);
+    this.leavingId = m.id;
+    if (this.engine && (this.phase === 'countdown' || this.phase === 'playing')) this.engine.forfeit(m.id);
+    this.leavingId = null;
+    if (this.session.started) this.session.markLeft(m.id);
     this.members.delete(playerId);
-    if (this.hostId === playerId) this.transferHost();
+    this.notice({ type: why === 'left' ? 'left' : 'seat_expired', id: m.id, name: m.name });
+
+    if (this.originalHostId === playerId) {
+      // The real host is gone for good — whoever is acting keeps it (or we pick someone).
+      this.originalHostId = null;
+      this.clearHostTimer();
+      if (this.hostId === playerId) this.assignActingHost(false);
+      else this.notice({ type: 'host', id: this.hostId, name: this.members.get(this.hostId)?.name ?? '', acting: false });
+    } else if (this.hostId === playerId) {
+      this.assignActingHost(false);
+    }
+
     if (this.connectedCount() === 0) this.emptySince = this.emptySince ?? Date.now();
+
+    // Not enough people left to keep a session going: end it with the rounds played so far.
+    if (this.session.started && this.phase !== 'results' && this.phase !== 'lobby' && this.members.size < 2) {
+      this.finishSession();
+    }
     this.touch();
     this.broadcastState();
   }
 
-  private transferHost(): void {
-    const candidates = [...this.members.values()]
-      .filter((m) => m.connected && m.id !== this.hostId)
-      .sort((a, b) => a.joinedAt - b.joinedAt);
-    const next = candidates[0] ?? [...this.members.values()].find((m) => m.id !== this.hostId);
-    if (next) {
-      this.hostId = next.id;
-      next.ready = true;
-    } else if (!this.members.has(this.hostId)) {
-      this.hostId = '';
+  private memberConnected(id: string): boolean {
+    return !!this.members.get(id)?.connected;
+  }
+
+  private startHostRecovery(hostId: string): void {
+    if (this.hostTimer) return; // one recovery timer at a time
+    this.originalHostId = this.originalHostId ?? hostId;
+    this.hostTimer = setTimeout(() => {
+      this.hostTimer = null;
+      if (this.memberConnected(this.hostId)) return; // host came back in time
+      this.assignActingHost();
+      this.broadcastState();
+    }, this.t.hostHandoffMs);
+  }
+
+  private clearHostTimer(): void {
+    if (this.hostTimer) clearTimeout(this.hostTimer);
+    this.hostTimer = null;
+  }
+
+  /** Earliest-joined connected player becomes host. `acting` = the original host may still return. */
+  private assignActingHost(acting = this.originalHostId !== null): void {
+    const next = [...this.members.values()]
+      .filter((m) => m.connected && m.id !== this.originalHostId)
+      .sort((a, b) => a.joinedAt - b.joinedAt)[0];
+    if (!next) {
+      // Nobody online to take over. Keep the seat holder as host; the next player to reconnect gets it.
+      if (!this.members.has(this.hostId)) this.hostId = [...this.members.values()].sort((a, b) => a.joinedAt - b.joinedAt)[0]?.id ?? '';
+      return;
+    }
+    if (next.id === this.hostId) return;
+    this.hostId = next.id;
+    next.ready = true;
+    this.notice({ type: 'host', id: next.id, name: next.name, acting });
+  }
+
+  // ---------------------------------------------------------------- activity / AFK
+
+  /** Something the player deliberately did. Clears AFK. */
+  private activity(m: Member, now = Date.now()): void {
+    m.lastInputAt = now;
+    this.lastActivity = now;
+    if (m.afk) {
+      m.afk = false;
+      this.notice({ type: 'back', id: m.id, name: m.name });
+      this.broadcastState();
     }
   }
 
-  // ---------- lobby ----------
+  /** Client says "I'm here" (tap/keypress). During a live round only real game input counts. */
+  markActive(playerId: string): void {
+    const m = this.members.get(playerId);
+    if (!m || this.phase === 'countdown' || this.phase === 'playing') return;
+    this.activity(m);
+  }
+
+  /** Called about once a second. AFK is informational: no kick, no forfeit, no score change. */
+  checkAfk(now: number): void {
+    let changed = false;
+    for (const m of this.members.values()) {
+      if (m.connected && !m.afk && now - m.lastInputAt >= this.t.afkAfterMs) {
+        m.afk = true;
+        changed = true;
+        this.notice({ type: 'afk', id: m.id, name: m.name });
+      }
+    }
+    if (changed) this.broadcastState();
+  }
+
+  // ---------------------------------------------------------------- lobby
 
   setReady(playerId: string, ready: boolean): void {
-    if (this.phase !== 'lobby') return;
     const m = this.members.get(playerId);
-    if (!m || m.id === this.hostId) return;
-    if (m.ready === ready) return;
+    if (!m) return;
+    this.activity(m);
+    if (this.phase !== 'lobby' || m.id === this.hostId || m.ready === ready) return;
     m.ready = ready;
     this.touch();
     this.broadcastState();
   }
 
+  configure(playerId: string, rounds: unknown): RoomError | null {
+    const m = this.members.get(playerId);
+    if (!m || playerId !== this.hostId) return 'Only the host can do that';
+    if (this.phase !== 'lobby' || this.session.started) return 'The session has already started';
+    if (!this.session.configure(rounds)) return 'Choose 10, 20 or 30 rounds';
+    this.activity(m);
+    this.touch();
+    this.broadcastState();
+    return null;
+  }
+
+  /** Host starts the session: scores reset, round 1 begins. */
   start(playerId: string, force: boolean): RoomError | null {
-    if (playerId !== this.hostId) return 'Only the host can do that';
-    if (this.phase !== 'lobby') return 'Match already in progress';
-    const present = [...this.members.values()].filter((m) => m.connected);
+    const m = this.members.get(playerId);
+    if (!m || playerId !== this.hostId) return 'Only the host can do that';
+    if (this.phase !== 'lobby') return 'The session has already started';
+    const present = this.connected();
     if (present.length < this.minPlayers) return 'Not enough players';
-    if (!force && present.some((m) => !m.ready)) return 'Not everyone is ready';
-
-    // Anyone still in their lobby-disconnect grace period is dropped before the match.
-    for (const m of [...this.members.values()]) if (!m.connected) this.removeMember(m.id);
-
-    this.matchNumber++;
+    if (!force && present.some((p) => !p.ready)) return 'Not everyone is ready';
+    this.activity(m);
+    this.session.start(present.map((p) => ({ id: p.id, name: p.name, color: p.color, shape: p.shape, slot: p.slot })));
     this.results = null;
+    this.startRound();
+    return null;
+  }
+
+  /** Final results → lobby for a fresh session. Old scores are discarded. */
+  rematch(playerId: string): RoomError | null {
+    if (playerId !== this.hostId) return 'Only the host can do that';
+    if (this.phase !== 'results') return 'The session is not over yet';
+    this.clearTransition();
+    this.phase = 'lobby';
+    this.engine = null;
+    this.results = null;
+    this.session.reset();
+    for (const m of this.members.values()) m.ready = m.id === this.hostId;
+    this.touch();
+    this.broadcastState();
+    return null;
+  }
+
+  // ---------------------------------------------------------------- rounds
+
+  /** Players who will take part in the next round: everyone connected. */
+  private eligibleForNextRound(): Member[] {
+    return this.connected();
+  }
+
+  private startRound(): void {
+    if (this.phase !== 'lobby' && this.phase !== 'round_results' && this.phase !== 'paused') return;
+    if (this.roundInProgress !== null) return; // a round is already running
+    if (this.session.isComplete) return this.finishSession();
+    const players = this.eligibleForNextRound();
+    if (players.length < 2) return this.pause();
+
+    this.clearTransition();
+    const round = this.session.nextRound;
+    for (const p of players) this.session.addPlayer({ id: p.id, name: p.name, color: p.color, shape: p.shape, slot: p.slot });
+    this.roundInProgress = round;
+    this.matchNumber++;
     this.phase = 'countdown';
     this.tickCount = 0;
-    const participants = [...this.members.values()]
-      .sort((a, b) => a.slot - b.slot)
-      .map((m) => ({ id: m.id, name: m.name, color: m.color, shape: m.shape }));
+    this.nextRoundAt = null;
 
-    this.engine = new GameEngine(participants, {
-      onEvent: (evt) => {
-        if (evt.type === 'start') {
-          this.phase = 'playing';
-          this.broadcastState();
-        }
-        this.io.to(this.code).emit('game:event', evt);
-      },
-      onFinished: (results) => {
-        this.results = results;
-        this.phase = 'results';
-        // Send a final snapshot so every client sees the same end positions.
-        this.io.to(this.code).emit('game:snapshot', this.engine!.snapshot(Date.now(), 'results'));
-        this.io.to(this.code).emit('game:results', results);
-        for (const m of this.members.values()) {
-          if (!m.connected && !m.removeTimer) {
-            m.removeTimer = setTimeout(() => this.removeMember(m.id), LOBBY_DISCONNECT_GRACE_MS);
+    this.engine = new GameEngine(
+      players.map((p) => ({ id: p.id, name: p.name, color: p.color, shape: p.shape })),
+      {
+        onEvent: (evt) => {
+          if (evt.type === 'start' && this.phase === 'countdown') {
+            this.phase = 'playing';
+            this.broadcastState();
           }
-        }
-        this.broadcastState();
+          this.io.to(this.code).emit('game:event', evt);
+        },
+        onFinished: (results) => this.finishRound(round, results),
       },
-    });
+      this.t.countdownMs,
+    );
     this.touch();
     this.broadcastState();
     this.io.to(this.code).emit('game:snapshot', this.engine.snapshot(Date.now(), 'countdown'));
-    return null;
   }
 
-  rematch(playerId: string): RoomError | null {
-    if (playerId !== this.hostId) return 'Only the host can do that';
-    if (this.phase !== 'results') return 'Match already in progress';
-    this.phase = 'lobby';
+  private finishRound(round: number, results: MatchResults): void {
+    if (this.roundInProgress !== round) return; // stale or duplicate finish
+    this.roundInProgress = null;
+    const remaining = this.members.size - (this.leavingId && this.members.has(this.leavingId) ? 1 : 0);
+    if (remaining < 2) {
+      // Everyone else left: this round isn't scored (nobody to beat) and the session is over.
+      return this.finishSession();
+    }
+    const summary = this.session.recordRound(round, results);
+    if (!summary) return;
+    this.results = results;
+    const engine = this.engine;
+    // Final snapshot so every client sees the same end positions.
+    if (engine) this.io.to(this.code).emit('game:snapshot', engine.snapshot(Date.now(), this.session.isComplete ? 'results' : 'round_results'));
+    this.io.to(this.code).emit('game:results', results);
+
+    if (this.session.isComplete) return this.finishSession();
+    this.phase = 'round_results';
+    this.scheduleNextRound();
+    this.touch();
+    this.broadcastState();
+  }
+
+  private scheduleNextRound(): void {
+    this.clearTransition();
+    this.nextRoundAt = Date.now() + this.t.roundResultsMs;
+    this.transitionTimer = setTimeout(() => {
+      this.transitionTimer = null;
+      if (this.phase !== 'round_results') return;
+      this.startRound();
+    }, this.t.roundResultsMs);
+  }
+
+  private clearTransition(): void {
+    if (this.transitionTimer) clearTimeout(this.transitionTimer);
+    this.transitionTimer = null;
+    this.nextRoundAt = null;
+  }
+
+  private pause(): void {
+    if (this.session.started && this.members.size < 2) return this.finishSession();
+    this.clearTransition();
     this.engine = null;
-    for (const m of [...this.members.values()]) {
-      if (!m.connected) this.removeMember(m.id);
-      else m.ready = m.id === this.hostId;
+    if (this.phase !== 'paused') {
+      this.phase = 'paused';
+      this.notice({ type: 'paused' });
     }
     this.touch();
     this.broadcastState();
-    return null;
   }
 
-  // ---------- gameplay ----------
+  private resumeFromPause(): void {
+    if (this.phase !== 'paused') return;
+    this.phase = 'round_results';
+    this.notice({ type: 'resumed' });
+    this.scheduleNextRound();
+  }
+
+  private finishSession(): void {
+    this.clearTransition();
+    this.roundInProgress = null;
+    this.engine = null;
+    this.phase = 'results';
+    const top = this.session.standings()[0];
+    this.notice({ type: 'session_complete', winnerId: top?.id ?? null });
+    this.touch();
+    this.broadcastState();
+  }
+
+  // ---------------------------------------------------------------- gameplay
 
   input(playerId: string, x: number, y: number): void {
     if (this.phase !== 'playing' && this.phase !== 'countdown') return;
+    const m = this.members.get(playerId);
+    if (!m) return;
     this.engine?.setInput(playerId, x, y);
-    this.lastActivity = Date.now();
+    // A zero vector is what a hidden tab sends — it is not "meaningful" input.
+    if (x !== 0 || y !== 0) this.activity(m);
   }
 
   dash(playerId: string): void {
     if (this.phase !== 'playing') return;
+    const m = this.members.get(playerId);
+    if (!m) return;
     this.engine?.requestDash(playerId);
-    this.lastActivity = Date.now();
+    this.activity(m);
   }
 
   /** Called by RoomManager at the fixed tick rate. */
   tick(nowMs: number): void {
     if (!this.engine || (this.phase !== 'countdown' && this.phase !== 'playing')) return;
-    this.engine.step(nowMs);
-    if (this.engine.isFinished) return;
+    const engine = this.engine;
+    engine.step(nowMs);
+    if (engine.isFinished || this.engine !== engine) return;
     this.tickCount++;
     if (this.tickCount % BROADCAST_EVERY === 0) {
       // Volatile: if a client's buffer is backed up, skip this snapshot rather than queueing stale state.
-      this.io.to(this.code).volatile.emit('game:snapshot', this.engine.snapshot(nowMs, this.phase));
+      this.io.to(this.code).volatile.emit('game:snapshot', engine.snapshot(nowMs, this.phase));
     }
   }
 
-  // ---------- state ----------
+  // ---------------------------------------------------------------- state
 
   touch(): void {
     this.lastActivity = Date.now();
+  }
+
+  private notice(n: RoomNotice): void {
+    this.io.to(this.code).emit('room:notice', n);
   }
 
   publicState(): RoomState {
@@ -274,7 +547,10 @@ export class Room {
         shape: m.shape,
         ready: m.ready,
         connected: m.connected,
+        seatExpiresAt: m.connected ? null : m.seatExpiresAt,
+        afk: m.connected && m.afk,
         isHost: m.id === this.hostId,
+        isOriginalHost: this.originalHostId === m.id && this.hostId !== m.id,
       }));
     return {
       code: this.code,
@@ -284,15 +560,89 @@ export class Room {
       minPlayers: this.minPlayers,
       maxPlayers: MAX_PLAYERS,
       matchNumber: this.matchNumber,
+      session: {
+        rounds: this.session.rounds,
+        round: this.roundInProgress ?? this.session.completedRounds,
+        nextRoundAt: this.nextRoundAt,
+        standings: this.session.started ? this.session.standings() : [],
+        lastRound: this.session.lastRound,
+      },
+      serverNow: Date.now(),
+      reconnectGraceMs: this.t.reconnectGraceMs,
+      afkAfterMs: this.t.afkAfterMs,
     };
   }
 
   broadcastState(): void {
     this.io.to(this.code).emit('room:state', this.publicState());
+    this.onChange();
+  }
+
+  // ---------------------------------------------------------------- persistence
+
+  toJSON(): RoomJSON {
+    return {
+      v: 2,
+      code: this.code,
+      phase: this.phase,
+      hostId: this.hostId,
+      originalHostId: this.originalHostId,
+      matchNumber: this.matchNumber,
+      minPlayers: this.minPlayers,
+      session: this.session.toJSON(),
+      lastActivity: this.lastActivity,
+      members: [...this.members.values()].map((m) => ({
+        id: m.id,
+        tokenHash: m.tokenHash,
+        name: m.name,
+        color: m.color,
+        shape: m.shape,
+        slot: m.slot,
+        ready: m.ready,
+        joinedAt: m.joinedAt,
+        lastInputAt: m.lastInputAt,
+        afk: m.afk,
+      })),
+    };
+  }
+
+  /**
+   * Rebuild a room after a server restart. Everyone starts disconnected with a fresh reconnect window.
+   * A round that was being played is not scored; the session resumes at that round once 2 players are back.
+   */
+  static restore(j: RoomJSON, io: IO, t: RoomTimings): Room {
+    const room = new Room(j.code, io, j.minPlayers, t);
+    room.session = Session.fromJSON(j.session);
+    room.matchNumber = j.matchNumber;
+    room.lastActivity = Date.now();
+    room.emptySince = Date.now();
+    const now = Date.now();
+    for (const mj of j.members) {
+      const m: Member = {
+        ...mj,
+        socketId: null,
+        connected: false,
+        afk: false,
+        seatTimer: null,
+        seatExpiresAt: now + t.reconnectGraceMs,
+        lastInputAt: now,
+      };
+      m.seatTimer = setTimeout(() => room.removeMember(m.id, 'seat_expired'), t.reconnectGraceMs);
+      room.members.set(m.id, m);
+    }
+    room.hostId = room.members.has(j.hostId) ? j.hostId : ([...room.members.keys()][0] ?? '');
+    room.originalHostId = j.originalHostId && room.members.has(j.originalHostId) ? j.originalHostId : null;
+    if (j.phase === 'lobby' || !room.session.started) room.phase = 'lobby';
+    else if (j.phase === 'results' || room.session.isComplete) room.phase = 'results';
+    else room.phase = 'paused';
+    if (room.hostId) room.startHostRecovery(room.hostId);
+    return room;
   }
 
   dispose(): void {
-    for (const m of this.members.values()) if (m.removeTimer) clearTimeout(m.removeTimer);
+    for (const m of this.members.values()) if (m.seatTimer) clearTimeout(m.seatTimer);
+    this.clearTransition();
+    this.clearHostTimer();
     this.members.clear();
     this.engine = null;
   }

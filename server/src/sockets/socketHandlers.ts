@@ -19,7 +19,7 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
     socket.data.playerId = null;
     socket.data.limits = createLimits();
 
-    const limited = (bucket: 'input' | 'dash' | 'action' | 'ping'): boolean => {
+    const limited = (bucket: 'input' | 'dash' | 'action' | 'ping' | 'active'): boolean => {
       if (socket.data.limits[bucket].take()) return false;
       // Persistent flooding gets the socket dropped.
       if (++socket.data.limits.strikes > MAX_STRIKES) socket.disconnect(true);
@@ -34,11 +34,11 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
       return { room, playerId };
     };
 
-    const attach = (room: Room, member: Member): JoinSuccess => {
+    const attach = (room: Room, member: Member, token: string): JoinSuccess => {
       socket.data.roomCode = room.code;
       socket.data.playerId = member.id;
       void socket.join(room.code);
-      return { room: room.publicState(), playerId: member.id, token: member.token };
+      return { room: room.publicState(), playerId: member.id, token };
     };
 
     /** Leave whatever room this socket is in (used before joining another). */
@@ -64,12 +64,12 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
       detach(true);
       const room = rooms.create();
       if (!room) return ack({ ok: false, error: 'Server is busy — try again shortly' });
-      const member = room.addMember(name, socket.id);
-      if (typeof member === 'string') {
+      const added = room.addMember(name, socket.id);
+      if (typeof added === 'string') {
         rooms.delete(room.code);
-        return ack({ ok: false, error: member });
+        return ack({ ok: false, error: added });
       }
-      ack({ ok: true, ...attach(room, member) });
+      ack({ ok: true, ...attach(room, added.member, added.token) });
     });
 
     socket.on('room:join', (payload, rawAck) => {
@@ -84,17 +84,14 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
       const room = rooms.get(code);
       if (!room) return ack({ ok: false, error: 'Room not found — check the code' });
 
-      // Duplicate join from the same socket (double click, retry): return the existing seat.
+      // Duplicate join from the same socket (double click, retry): never create a second seat.
       const existing = currentRoom();
-      if (existing && existing.room.code === code) {
-        const m = existing.room.members.get(existing.playerId)!;
-        return ack({ ok: true, room: room.publicState(), playerId: m.id, token: m.token });
-      }
+      if (existing && existing.room.code === code) return ack({ ok: false, error: 'You are already in this room' });
 
-      const member = room.addMember(name, socket.id);
-      if (typeof member === 'string') return ack({ ok: false, error: member });
+      const added = room.addMember(name, socket.id);
+      if (typeof added === 'string') return ack({ ok: false, error: added });
       detach(true);
-      ack({ ok: true, ...attach(room, member) });
+      ack({ ok: true, ...attach(room, added.member, added.token) });
     });
 
     socket.on('room:resume', (payload, rawAck) => {
@@ -123,7 +120,7 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
         }
       }
       if (socket.data.roomCode && socket.data.roomCode !== code) detach(true);
-      ack({ ok: true, ...attach(room, member), results: room.results });
+      ack({ ok: true, ...attach(room, member, payload.token), results: room.results });
     });
 
     socket.on('room:leave', () => {
@@ -136,6 +133,22 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
       const ctx = currentRoom();
       if (!ctx || !isObject(payload) || typeof payload.ready !== 'boolean') return;
       ctx.room.setReady(ctx.playerId, payload.ready);
+    });
+
+    socket.on('session:configure', (payload, rawAck) => {
+      const ack = safeAck(rawAck);
+      if (limited('action')) return ack({ ok: false, error: 'Slow down a little' });
+      const ctx = currentRoom();
+      if (!ctx) return ack({ ok: false, error: 'You are not in a room' });
+      if (!isObject(payload)) return ack({ ok: false, error: 'Invalid request' });
+      const err = ctx.room.configure(ctx.playerId, payload.rounds);
+      ack(err ? { ok: false, error: err } : { ok: true });
+    });
+
+    socket.on('player:active', () => {
+      if (limited('active')) return;
+      const ctx = currentRoom();
+      if (ctx) ctx.room.markActive(ctx.playerId);
     });
 
     socket.on('lobby:start', (payload, rawAck) => {

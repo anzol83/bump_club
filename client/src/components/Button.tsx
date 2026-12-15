@@ -26,7 +26,7 @@ export function Button({
     <button
       type="button"
       {...rest}
-      className={`inline-flex select-none items-center justify-center rounded-full font-bold tracking-[0.06em] uppercase transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:active:scale-100 ${variants[variant]} ${sizes[size]} ${className}`}
+      className={`inline-flex select-none items-center justify-center rounded-lg font-bold tracking-[0.06em] uppercase transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:active:scale-100 ${variants[variant]} ${sizes[size]} ${className}`}
     >
       {children}
     </button>

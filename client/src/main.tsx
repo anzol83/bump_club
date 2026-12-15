@@ -3,13 +3,14 @@ import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/geist';
 import './index.css';
 import App from './App';
-import { initRoomStore } from './services/roomStore';
+import { getStoreState, initRoomStore } from './services/roomStore';
 import { gameFeed } from './game/SnapshotBuffer';
+import { audioDebug } from './services/audio';
 
 initRoomStore();
 
-// Read-only debug hook (handy for automated tests and support): latest server snapshot.
-(window as unknown as { __bumpclub: unknown }).__bumpclub = { snapshot: () => gameFeed.latest };
+// Read-only debug hooks (handy for automated tests and support): latest server snapshot, audio state.
+(window as unknown as { __bumpclub: unknown }).__bumpclub = { snapshot: () => gameFeed.latest, audio: audioDebug, room: () => getStoreState().room };
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
