@@ -4,7 +4,6 @@ import {
   DASH_COOLDOWN,
   DASH_DURATION,
   DASH_IMPULSE,
-  DISCONNECT_GRACE_MS,
   KO_CREDIT_MS,
   TICK_DT,
   profileFor,
@@ -12,7 +11,8 @@ import {
 } from './constants';
 import { integrate, resolveCollisions } from './Physics';
 import { Player } from './Player';
-import type { GameEvent, MatchResults, PlayerStats, Snapshot } from '../types/protocol';
+import { eliminationPointsFor, placementPointsFor } from './scoring';
+import type { EliminationReason, GameEvent, MatchResults, PlayerStats, Snapshot } from '../types/protocol';
 
 export interface EngineParticipant {
   id: string;
@@ -40,14 +40,19 @@ export class GameEngine {
   private readonly info = new Map<string, EngineParticipant>();
   private phase: EnginePhase = 'countdown';
   /** Simulated ms since match start. Negative during the countdown. */
-  elapsedMs = -COUNTDOWN_SECONDS * 1000;
-  private lastCountdownValue = COUNTDOWN_SECONDS + 1;
+  elapsedMs: number;
+  private lastCountdownValue: number;
   private eliminationOrder = 0;
+  /** Victims that have already produced elimination credit — a player can only ever be worth one point. */
+  private readonly credited = new Set<string>();
 
   constructor(
     participants: EngineParticipant[],
     private readonly cb: EngineCallbacks,
+    countdownMs = COUNTDOWN_SECONDS * 1000,
   ) {
+    this.elapsedMs = -countdownMs;
+    this.lastCountdownValue = Math.ceil(countdownMs / 1000) + 1;
     const n = participants.length;
     this.profile = profileFor(n);
     this.arena = new Arena(this.profile.keyframes);
@@ -94,6 +99,10 @@ export class GameEngine {
     p.dashRequested = true;
   }
 
+  /**
+   * A disconnected player's character stays in the arena with no input: it can still be bumped out
+   * or caught by the shrinking edge, exactly like anyone else. (Their seat is held by the Room.)
+   */
   setConnected(id: string, connected: boolean, nowMs: number): void {
     const p = this.players.get(id);
     if (!p) return;
@@ -102,12 +111,13 @@ export class GameEngine {
     if (!connected) p.setInput(0, 0);
   }
 
-  /** Remove a player that left voluntarily mid-match: eliminate immediately. */
-  forfeit(id: string): void {
+  /** Remove a player who left the room mid-round (or whose seat expired): out immediately, nobody gets a point. */
+  forfeit(id: string, nowMs = Date.now()): void {
     const p = this.players.get(id);
     if (!p || !p.alive || this.phase === 'finished') return;
     p.setInput(0, 0);
-    this.eliminate([p]);
+    p.leftRoom = true;
+    this.eliminate([p], nowMs, 'left');
     this.checkWinner();
   }
 
@@ -133,8 +143,7 @@ export class GameEngine {
     const warn = this.arena.update(elapsedSec);
     if (warn) this.cb.onEvent({ type: 'shrink', stage: warn.warnStage, seconds: warn.secondsUntil });
 
-    // Timers, dash execution and disconnect grace.
-    const toEliminate: Player[] = [];
+    // Timers and dash execution.
     for (const p of this.order) {
       if (!p.alive) continue;
       if (p.dashCooldown > 0) p.dashCooldown = Math.max(0, p.dashCooldown - TICK_DT);
@@ -160,12 +169,7 @@ export class GameEngine {
           this.cb.onEvent({ type: 'dash', id: p.id });
         }
       }
-
-      if (!p.connected && p.disconnectedAt !== null && nowMs - p.disconnectedAt >= DISCONNECT_GRACE_MS) {
-        toEliminate.push(p);
-      }
     }
-    if (toEliminate.length) this.eliminate(toEliminate, nowMs);
 
     for (const p of this.order) if (p.alive) integrate(p, TICK_DT);
 
@@ -180,12 +184,16 @@ export class GameEngine {
     for (const p of this.order) {
       if (p.alive && !this.arena.contains(p.x, p.y)) out.push(p);
     }
-    if (out.length) this.eliminate(out, nowMs);
+    if (out.length) this.eliminate(out, nowMs, 'ring');
 
     this.checkWinner();
   }
 
-  private eliminate(list: Player[], nowMs = Date.now()): void {
+  /**
+   * Take players out of play. Only `reason === 'ring'` (they left the arena) can be credited, and only
+   * when a dash hit them (or a body it launched) within KO_CREDIT_MS. Each victim can be credited once.
+   */
+  private eliminate(list: Player[], nowMs: number, reason: EliminationReason): void {
     const alive = this.aliveCount();
     // If this would wipe out everyone left, the one closest to the centre survives the tie.
     if (list.length >= alive && alive > 0) {
@@ -218,12 +226,20 @@ export class GameEngine {
       this.eliminationOrder++;
 
       let by: string | null = null;
-      if (p.lastHitBy && nowMs - p.lastHitAt <= KO_CREDIT_MS && p.lastHitBy !== p.id) {
-        by = p.lastHitBy;
-        const killer = this.players.get(by);
-        if (killer) killer.knockouts++;
+      const killer = p.lastHitBy ? this.players.get(p.lastHitBy) : undefined;
+      if (
+        reason === 'ring' &&
+        killer &&
+        killer.id !== p.id &&
+        nowMs - p.lastHitAt >= 0 &&
+        nowMs - p.lastHitAt <= KO_CREDIT_MS &&
+        !this.credited.has(p.id)
+      ) {
+        this.credited.add(p.id);
+        killer.knockouts++;
+        by = killer.id;
       }
-      this.cb.onEvent({ type: 'eliminated', id: p.id, by, x: round(p.x), y: round(p.y), remaining });
+      this.cb.onEvent({ type: 'eliminated', id: p.id, by, x: round(p.x), y: round(p.y), remaining, reason });
     }
   }
 
@@ -243,16 +259,22 @@ export class GameEngine {
     const duration = Math.max(0, this.elapsedMs);
     const stats: PlayerStats[] = this.order.map((p) => {
       const info = this.info.get(p.id)!;
+      const placement = p.placement || 1;
+      const placementPoints = placementPointsFor(placement, p.leftRoom);
+      const knockouts = p.knockouts;
       return {
         id: p.id,
         name: info.name,
         color: info.color,
         shape: info.shape,
-        placement: p.placement || 1,
-        knockouts: p.knockouts,
+        placement,
+        placementPoints,
+        knockouts,
+        points: placementPoints + eliminationPointsFor(knockouts),
         hitsLanded: p.hitsLanded,
         dashes: p.dashes,
         survivedMs: Math.round(p.alive ? duration : (p.eliminatedAtMs ?? duration)),
+        left: p.leftRoom,
       };
     });
     stats.sort((a, b) => a.placement - b.placement);

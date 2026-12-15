@@ -7,6 +7,7 @@ import { Logo } from '../components/Logo';
 import { GameView } from '../components/room/GameView';
 import { LobbyView } from '../components/room/LobbyView';
 import { hasSessionFor, joinRoom, resumeRoom, useStore } from '../services/roomStore';
+import { setMusicWanted } from '../services/audio';
 
 const CODE_RE = /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/;
 
@@ -37,6 +38,13 @@ export default function RoomPage() {
       cancelled = true;
     };
   }, [code, validCode, inThisRoom]);
+
+  // Background music plays only while you are in a room (lobby, match, results) and stops when you leave.
+  useEffect(() => {
+    if (!inThisRoom) return;
+    setMusicWanted(true);
+    return () => setMusicWanted(false);
+  }, [inThisRoom]);
 
   // If we get removed from the room (inactivity, another tab), go home where the reason is shown.
   useEffect(() => {

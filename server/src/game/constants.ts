@@ -29,8 +29,18 @@ export const ATTACKER_RECOIL = 0.25; // attacker keeps this share of velocity af
 export const BODY_RESTITUTION = 0.45;
 export const MAX_SPEED = 1500;
 
-/** Knockout credit window (ms) — eliminations within this time of a hit are credited to the hitter. */
-export const KO_CREDIT_MS = 4000;
+/**
+ * Knockout credit window (ms). A player who leaves the arena within this time of being hit by a dash
+ * (directly, or by a body that dash sent flying) is credited to the dasher as an elimination.
+ * 1s comfortably covers a real knock-off: knockback decays with KNOCKED_FRICTION 2.4, so about 90% of
+ * the slide distance is travelled inside the first second.
+ * Known limitation: a player who walks off on their own within 1s of being hit still credits the dasher.
+ */
+export const KO_CREDIT_MS = 1000;
+
+/** Scoring (per round): +1 per credited elimination, +3 for 1st place, +2 for 2nd, nothing else. */
+export const POINTS_PER_ELIMINATION = 1;
+export const PLACEMENT_POINTS: Readonly<Record<number, number>> = { 1: 3, 2: 2 };
 
 /** Arena + match pacing, chosen per match from the number of players. */
 export interface MatchProfile {
@@ -79,8 +89,6 @@ export function profileFor(playerCount: number): MatchProfile {
 export const SHRINK_WARNING_LEAD = 3; // seconds of warning before each shrink stage
 
 export const COUNTDOWN_SECONDS = 3;
-export const DISCONNECT_GRACE_MS = 5000;
-export const LOBBY_DISCONNECT_GRACE_MS = 4000;
 
 export const PLAYER_COLORS = ['#D9FF63', '#5CC8FF', '#FF6FB5', '#FF9F43', '#A98BFF', '#2EE6C5', '#F4F5EF', '#FFD447'] as const;
 export const PLAYER_SHAPES: readonly PlayerShape[] = ['circle', 'square', 'triangle', 'diamond', 'hexagon', 'pentagon', 'star', 'octagon'];

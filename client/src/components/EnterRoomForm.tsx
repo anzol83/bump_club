@@ -82,7 +82,7 @@ export function EnterRoomForm({ mode, fixedCode, submitLabel, onSubmit }: Props)
             spellCheck={false}
             placeholder="K7P2QX"
             aria-invalid={!!error}
-            className="h-14 w-full rounded-2xl border border-line bg-bg px-4 font-mono text-2xl font-bold tracking-[0.35em] text-ink uppercase placeholder:text-line focus:border-accent focus:outline-none"
+            className="h-14 w-full rounded-lg border border-line bg-bg px-4 font-mono text-2xl font-bold tracking-[0.35em] text-ink uppercase placeholder:text-line focus:border-accent focus:outline-none"
           />
         </label>
       )}
@@ -95,7 +95,7 @@ export function EnterRoomForm({ mode, fixedCode, submitLabel, onSubmit }: Props)
           autoComplete="nickname"
           placeholder="e.g. Bumpy"
           aria-invalid={!!error}
-          className="h-14 w-full rounded-2xl border border-line bg-bg px-4 text-lg font-semibold text-ink placeholder:text-muted/50 focus:border-accent focus:outline-none"
+          className="h-14 w-full rounded-lg border border-line bg-bg px-4 text-lg font-semibold text-ink placeholder:text-muted/50 focus:border-accent focus:outline-none"
         />
       </label>
       <p role="alert" aria-live="polite" className={`min-h-5 text-sm ${error ? 'text-danger' : 'text-transparent'}`}>

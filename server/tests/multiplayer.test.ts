@@ -109,7 +109,8 @@ async function steer(c: Client, target: () => { x: number; y: number } | null, m
 
 async function main() {
   const server: ChildProcess = spawn(process.execPath, [path.join(__dirname, '../node_modules/tsx/dist/cli.mjs'), path.join(__dirname, '../src/index.ts')], {
-    env: { ...process.env, PORT: String(PORT), CLIENT_URL: 'http://localhost:5173' },
+    // Short reconnect / host windows so the test doesn't wait 5 minutes; results delay stays at its 5 s default.
+    env: { ...process.env, PORT: String(PORT), CLIENT_URL: 'http://localhost:5173', RECONNECT_GRACE_MS: '3000', HOST_HANDOFF_MS: '1500', SESSION_STORE: 'memory', ROUND_RESULTS_MS: '' },
     stdio: ['ignore', 'pipe', 'inherit'],
   });
   await new Promise<void>((resolve) => server.stdout!.on('data', (d) => String(d).includes('listening') && resolve()));
@@ -274,14 +275,16 @@ async function main() {
     for (const p of sn.p) for (const q of sn.p) if (p !== q && p.e && q.e) minDist = Math.min(minDist, Math.hypot(p.x - q.x, p.y - q.y));
     check(`   no lasting overlap (min centre distance ${minDist.toFixed(1)})`, minDist > 40);
 
-    // 19a. Disconnect during match → marked + eliminated after grace
+    // 19a. Disconnect during a round → marked, stays in play, removed only when the seat expires
     console.log('\nDisconnects');
     const leaver = others[6];
     const leaverId = leaver.id;
     leaver.s.disconnect();
     check('19a. disconnected player flagged in snapshots', await waitFor(() => host.snap?.p.find((p) => p.i === leaverId)?.dc === 1, 1500));
-    check('19b. still alive during grace period', host.snap?.p.find((p) => p.i === leaverId)?.e === 1);
-    check('19c. eliminated after grace period', await waitFor(() => host.events.some((e) => e.type === 'eliminated' && e.id === leaverId), 7000));
+    check('19b. still in play during the reconnect window', host.snap?.p.find((p) => p.i === leaverId)?.e === 1);
+    const seat = host.state!.players.find((p) => p.id === leaverId);
+    check('   seat reserved with an expiry time', !!seat && !seat.connected && !!seat.seatExpiresAt && seat.seatExpiresAt > host.state!.serverNow);
+    check('19c. out of the round when the seat expires (3 s in this test)', await waitFor(() => host.events.some((e) => e.type === 'eliminated' && e.id === leaverId), 7000));
 
     // Resume with token (page refresh)
     const refresher = others[0];
@@ -338,23 +341,43 @@ async function main() {
     check('   results mode is ffa', res.mode === 'ffa');
     check('   results contain stats for all 8 players with placements 1..8', res.stats.length === 8 && new Set(res.stats.map((s) => s.placement)).size === 8);
     check('   attacker credited with a hit', (res.stats.find((s) => s.id === attacker.id)?.hitsLanded ?? 0) >= 1);
-    check('   phase is results', await waitFor(() => host.state?.phase === 'results'));
+    // Scoring, decided by the server.
+    const elimEvents = host.events.filter((e) => e.type === 'eliminated') as Extract<GameEvent, { type: 'eliminated' }>[];
+    const creditedBy = new Map<string, number>();
+    for (const e of elimEvents) if (e.by) creditedBy.set(e.by, (creditedBy.get(e.by) ?? 0) + 1);
+    check('   scoring: knockouts match the credited elimination events', res.stats.every((s) => s.knockouts === (creditedBy.get(s.id) ?? 0)), JSON.stringify([...creditedBy]));
+    check('   scoring: winner gets exactly 3 + their knockouts', res.stats.find((s) => s.id === res.winnerId)!.points === 3 + (creditedBy.get(res.winnerId!) ?? 0));
+    check('   results ordered by placement', res.stats.every((s, i) => s.placement === i + 1));
+    const timedOut = elimEvents.filter((e) => e.id === leaverId);
+    check('   scoring: an expired seat credited nobody', timedOut.length === 1 && timedOut[0].reason === 'left' && timedOut[0].by === null, JSON.stringify(timedOut));
+    check('   placement points: 1st +3, 2nd +2, others 0', res.stats.every((s) => s.placementPoints === (s.left ? 0 : s.placement === 1 ? 3 : s.placement === 2 ? 2 : 0)));
+    check('   round points = placement + knockouts', res.stats.every((s) => s.points === s.placementPoints + s.knockouts));
+    check('   phase is round_results', await waitFor(() => host.state?.phase === 'round_results'));
+    const rs = host.state!;
+    const gap = rs.session.nextRoundAt! - rs.serverNow;
+    check(`   next round scheduled in 5 s (${gap} ms)`, gap > 4000 && gap <= 5000);
+    check('   ROUND 1 / 10 with standings for every player', rs.session.round === 1 && rs.session.rounds === 10 && rs.session.standings.length === 8);
+    check('   session totals match round 1 points', rs.session.standings.every((st) => st.points === (res.stats.find((x) => x.id === st.id)?.points ?? 0)));
+    check('   expired seat stays on the board, marked left', rs.session.standings.find((st) => st.id === leaverId)?.left === true);
 
-    // 18. Rematch
-    console.log('\nRematch');
+    // 18. Rounds continue automatically; host can't jump back to the lobby mid-session
+    console.log('\nNext round');
     const nr = await rematch(others[1]);
-    check('   non-host cannot trigger rematch', !nr.ok);
+    check('   non-host cannot reset the session', !nr.ok);
     const rm = await rematch(host);
-    check('18. host returns everyone to the lobby', rm.ok && (await waitFor(() => host.state?.phase === 'lobby')));
-    check('   disconnected player removed from the lobby', await waitFor(() => !host.state!.players.some((p) => p.id === leaverId)));
-    check('   match counter advanced', host.state!.matchNumber === 1);
-    const st2 = await start(host, true);
-    check('   second match starts in the same room', st2.ok && (await waitFor(() => host.events.filter((e) => e.type === 'start').length === 2, 4500)), st2.error);
+    check('   host cannot reset mid-session', !rm.ok && /not over/.test(rm.error ?? ''), rm.error);
+    const cfg = await new Promise<{ ok: boolean }>((resolve) => host.s.emit('session:configure', { rounds: 20 }, (r) => resolve(r)));
+    check('   session length is fixed once started', !cfg.ok && host.state!.session.rounds === 10);
+    check('18. round 2 starts automatically after the results', await waitFor(() => host.state?.session.round === 2 && host.state.phase !== 'round_results', 6500));
+    check('   round 2 runs with the players still here', await waitFor(() => host.events.filter((e) => e.type === 'start').length === 2, 4500));
 
     // 19e. Host disconnect → transfer
     const hostId = host.id;
     host.s.disconnect();
-    check('19e. host privileges transfer when host disconnects', await waitFor(() => !!others[1].state && others[1].state.hostId !== hostId && others[1].state.hostId !== ''));
+    await sleep(500);
+    check('19e. host keeps control during the 1.5 s recovery window (test setting)', others[1].state!.hostId === hostId);
+    check('   then an acting host takes over', await waitFor(() => !!others[1].state && others[1].state.hostId !== hostId && others[1].state.hostId !== '', 4000));
+    check('   original host is flagged', others[1].state!.players.find((p) => p.id === hostId)?.isOriginalHost === true);
 
     // ---- 1v1 duel that is actually fought ----
     console.log('\n1v1 duel');
@@ -404,16 +427,21 @@ async function main() {
     const dElim = d1.events.find((e) => e.type === 'eliminated' && e.id === d2.id);
     check('   remaining count is 1 after the duel elimination', dElim?.type === 'eliminated' && dElim.remaining === 1);
     check('   1v1 winner is the remaining player', await waitFor(() => d1.events.some((e) => e.type === 'winner' && e.id === d1.id), 3000));
-    check('   1v1 results: mode duel, 2 stat rows, placements 1 & 2', await waitFor(() => d2.results?.mode === 'duel' && d2.results.winnerId === d1.id && d2.results.stats.length === 2 && d2.results.stats.map((x) => x.placement).join() === '1,2'));
+    check('   1v1 results: mode duel, 2 stat rows, placements 1 & 2', await waitFor(() => d2.results?.mode === 'duel' && d2.results.winnerId === d1.id && d2.results.stats.length === 2 && [...d2.results.stats].sort((a, b) => a.placement - b.placement).map((x) => x.placement).join() === '1,2'));
     check('   1v1 hit credited in stats', (d1.results?.stats.find((x) => x.id === d1.id)?.hitsLanded ?? 0) >= 1);
-    const dr = await rematch(d1);
-    check('   1v1 rematch back to lobby', dr.ok && (await waitFor(() => d2.state?.phase === 'lobby')));
-    const sd2 = await start(d1, true);
-    check('   second 1v1 starts in the same room', sd2.ok && (await waitFor(() => d1.snap?.m === 'duel' && d1.state?.matchNumber === 2)), sd2.error);
-    // Opponent disconnects mid-duel → remaining player wins after the grace period.
+    const r1 = d1.results!.stats;
+    check('   1v1 round points: winner 3 (+KOs), loser 2', r1.find((x) => x.id === d1.id)!.placementPoints === 3 && r1.find((x) => x.id === d2.id)!.placementPoints === 2);
+    check('   second 1v1 round starts automatically', await waitFor(() => d1.snap?.m === 'duel' && d1.state?.matchNumber === 2 && d1.state.session.round === 2, 7000));
+    // Opponent disconnects mid-duel and never comes back → seat expires → round and session end.
     await waitFor(() => d1.state?.phase === 'playing', 4000);
     d2.s.disconnect();
-    check('   1v1: opponent disconnect → winner after grace period', await waitFor(() => d1.results?.winnerId === d1.id && d1.state?.matchNumber === 2 && d1.state.phase === 'results', 8000));
+    check('   1v1: opponent offline, round keeps going while the seat is held', await waitFor(() => d1.state?.players.find((p) => p.id === d2.id)?.connected === false, 1500) && d1.state!.phase === 'playing');
+    check('   1v1: seat expiry ends the session (only 1 player left); unfinished round 2 is not scored', await waitFor(() => d1.state?.phase === 'results' && d1.state.session.round === 1, 8000));
+    const tEvt = d1.events.filter((e) => e.type === 'eliminated').at(-1);
+    check('   1v1: leaving is never a knockout (reason left, nobody credited)', tEvt?.type === 'eliminated' && tEvt.reason === 'left' && tEvt.by === null);
+    check('   1v1: final standings kept for both, leaver marked left', d1.state!.session.standings.length === 2 && d1.state!.session.standings.find((x) => x.id === d2.id)!.left);
+    const dr = await rematch(d1);
+    check('   new session from the final leaderboard → lobby, scores reset', dr.ok && (await waitFor(() => d1.state?.phase === 'lobby' && d1.state.session.standings.length === 0)));
 
     // ---- 3-player free-for-all ----
     console.log('\n3-player free-for-all');
@@ -440,7 +468,8 @@ async function main() {
     check('   3p: first elimination leaves 2 playing (no premature winner)', t[0].events.some((e) => e.type === 'eliminated' && e.id === t[2].id && e.remaining === 2) && !t[0].events.some((e) => e.type === 'winner'));
     check('   3p: match keeps its FFA arena after dropping to 2', t[0].snap?.m === 'ffa' && t[0].snap.r0 === 560);
     await walkOut(t[1], 2500);
-    check('   3p: winner detected when down to 1', await waitFor(() => t[0].results?.winnerId === t[0].id && t[0].results.mode === 'ffa' && t[0].results.stats.map((x) => x.placement).join() === '1,2,3'));
+    check('   3p: winner detected when down to 1', await waitFor(() => t[0].results?.winnerId === t[0].id && t[0].results.mode === 'ffa' && [...t[0].results.stats].sort((a, b) => a.placement - b.placement).map((x) => x.placement).join() === '1,2,3'));
+    check('   3p: walk-offs are uncredited (placement points only: 3, 2, 0)', t[0].results!.stats.map((x) => x.points).join() === '3,2,0' && t[0].events.filter((e) => e.type === 'eliminated').every((e) => e.type === 'eliminated' && e.by === null && e.reason === 'ring'));
 
     // ---- Room B: idle 1v1 must still end, inside the 60–90s window ----
     console.log('\nIdle 1v1 room B (shrinking arena, waiting up to 90s)');
@@ -455,13 +484,14 @@ async function main() {
     check(`   idle 1v1 ends on its own inside 60–90s (lasted ${(lasted / 1000).toFixed(1)}s)`, ended && lasted >= 60000 && lasted <= 90000);
     check('   simultaneous ring-out resolved to a single winner', !!b.results?.winnerId && b.results.stats.filter((x) => x.placement === 1).length === 1);
 
-    // 19f. Lobby disconnect removes the player
+    // 19f. Lobby disconnect keeps the seat for the reconnect window, then frees it
     const lobbyHost = room2Host;
     const lobbyGuest = await makeClient('Guest');
     await join(lobbyGuest, code2);
     await waitFor(() => lobbyHost.state?.players.length === 2);
     lobbyGuest.s.disconnect();
-    check('19f. lobby disconnect removes the player after a short grace', await waitFor(() => lobbyHost.state?.players.length === 1, 6000));
+    check('19f. lobby disconnect keeps the seat (shown offline)', await waitFor(() => lobbyHost.state?.players.find((p) => p.name === 'Guest')?.connected === false, 1500) && lobbyHost.state!.players.length === 2);
+    check('   …and frees it when the reconnect window ends', await waitFor(() => lobbyHost.state?.players.length === 1, 6000));
 
     for (const c of [...others, ninth, late, room2Host, dupeName, forged, ...roomB, d1, ...t]) c.s.disconnect();
   } finally {

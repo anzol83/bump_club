@@ -50,7 +50,7 @@ export function Modal({ title, onClose, children, labelledBy = 'modal-title' }: 
         aria-modal="true"
         aria-labelledby={labelledBy}
         tabIndex={-1}
-        className="relative w-full max-w-md rounded-t-3xl border border-line bg-surface p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl animate-rise sm:rounded-3xl sm:p-8"
+        className="relative max-h-[100dvh] w-full max-w-md overflow-y-auto rounded-t-2xl border border-line bg-surface p-6 pb-[max(1.5rem,env(safe-area-inset-bottom))] shadow-2xl animate-rise sm:max-h-[calc(100dvh-3rem)] sm:rounded-2xl sm:p-8"
       >
         <button type="button" data-close onClick={onClose} aria-label="Close" className="absolute top-4 right-4 grid size-9 place-items-center rounded-full text-muted hover:bg-surface-2 hover:text-ink">
           <X size={18} />

@@ -1,7 +1,8 @@
 import { useSyncExternalStore } from 'react';
 import { getSocket } from './socket';
 import { gameFeed } from '../game/SnapshotBuffer';
-import type { JoinSuccess, MatchResults, RoomState } from '../types/protocol';
+import { clearToasts, pushToast } from './toasts';
+import type { JoinSuccess, MatchResults, RoomNotice, RoomState } from '../types/protocol';
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting';
 
@@ -11,6 +12,8 @@ export interface StoreState {
   playerId: string | null;
   results: MatchResults | null;
   kicked: string | null;
+  /** serverNow − Date.now() at the last state update, for accurate countdowns. */
+  serverOffset: number;
 }
 
 interface Session {
@@ -27,6 +30,7 @@ let state: StoreState = {
   playerId: null,
   results: null,
   kicked: null,
+  serverOffset: 0,
 };
 const listeners = new Set<() => void>();
 
@@ -73,10 +77,40 @@ export function initRoomStore(): void {
   socket.on('disconnect', () => set({ connection: state.room ? 'reconnecting' : 'connecting' }));
   socket.io.on('reconnect_attempt', () => set({ connection: 'reconnecting' }));
 
+  // Switching tabs never leaves the room. But a phone may suspend the page long enough for the
+  // connection to drop; when the page is visible again, reconnect straight away instead of waiting
+  // for the next back-off attempt (the 'connect' handler above then reclaims the seat).
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && !socket.connected) socket.connect();
+  });
+  window.addEventListener('online', () => {
+    if (!socket.connected) socket.connect();
+  });
+
+  // AFK is cleared by real game input during a round. Outside a round, any tap/key says "I'm here".
+  let lastActive = 0;
+  const imHere = () => {
+    const me = state.room?.players.find((p) => p.id === state.playerId);
+    if (!me?.afk || state.room?.phase === 'playing' || state.room?.phase === 'countdown') return;
+    const now = Date.now();
+    if (now - lastActive < 1000) return;
+    lastActive = now;
+    socket.emit('player:active');
+  };
+  window.addEventListener('pointerdown', imHere, { passive: true });
+  window.addEventListener('keydown', imHere);
+
+  socket.on('room:notice', (n) => {
+    // Round over: in-game toasts ("X fell out") have done their job — make room for the results.
+    if (n.type === 'session_complete') clearToasts();
+    const text = noticeText(n);
+    if (text) pushToast(text, n.type === 'paused' || n.type === 'seat_expired' ? 'warn' : 'info');
+  });
+
   socket.on('room:state', (room) => {
     if (state.room && room.code !== state.room.code) return;
-    const patch: Partial<StoreState> = { room };
-    if (room.phase === 'lobby' || room.phase === 'countdown') patch.results = null;
+    const patch: Partial<StoreState> = { room, serverOffset: room.serverNow - Date.now() };
+    if (room.phase === 'lobby') patch.results = null;
     if (state.room && room.matchNumber !== state.room.matchNumber) gameFeed.reset();
     set(patch);
   });
@@ -88,12 +122,43 @@ export function initRoomStore(): void {
   });
 }
 
+function nameOf(id: string | null): string {
+  return state.room?.players.find((p) => p.id === id)?.name ?? state.room?.session.standings.find((p) => p.id === id)?.name ?? 'Someone';
+}
+
+/** Turn a server notice into a short toast (or nothing, if it isn't worth interrupting for). */
+export function noticeText(n: RoomNotice): string | null {
+  const mine = 'id' in n && n.id === state.playerId;
+  switch (n.type) {
+    case 'disconnected':
+      return mine ? null : `${n.name} lost connection · seat held`;
+    case 'reconnected':
+      return mine ? null : `${n.name} is back`;
+    case 'seat_expired':
+      return `${n.name} didn't make it back`;
+    case 'left':
+      return mine ? null : `${n.name} left`;
+    case 'afk':
+      return mine ? "You're AFK · move or tap to come back" : `${n.name} is AFK`;
+    case 'back':
+      return mine ? null : `${n.name} is back`;
+    case 'host':
+      return mine ? (n.acting ? "You're host for now" : "You're the host") : n.acting ? `${n.name} is host for now` : `${n.name} is the host`;
+    case 'paused':
+      return 'Paused · waiting for a second player';
+    case 'resumed':
+      return 'Back on · next round starting';
+    case 'session_complete':
+      return n.winnerId === state.playerId ? 'Session over · you win!' : `Session over · ${nameOf(n.winnerId)} wins`;
+  }
+}
+
 type Result = { ok: true; code: string } | { ok: false; error: string };
 
 function onJoined(res: JoinSuccess): Result {
   writeSession({ code: res.room.code, playerId: res.playerId, token: res.token });
   gameFeed.reset();
-  set({ room: res.room, playerId: res.playerId, results: null, kicked: null });
+  set({ room: res.room, playerId: res.playerId, results: null, kicked: null, serverOffset: res.room.serverNow - Date.now() });
   return { ok: true, code: res.room.code };
 }
 
@@ -132,7 +197,7 @@ export async function resumeRoom(code: string): Promise<boolean> {
     }
     return false;
   }
-  set({ room: res.room, playerId: res.playerId, results: res.results, kicked: null });
+  set({ room: res.room, playerId: res.playerId, results: res.results, kicked: null, serverOffset: res.room.serverNow - Date.now() });
   return true;
 }
 
@@ -151,12 +216,22 @@ export function setReady(ready: boolean): void {
   getSocket().emit('lobby:ready', { ready });
 }
 
+/** Host only, lobby only. The server validates (10, 20 or 30). */
+export function configureSession(rounds: number): Promise<{ ok: boolean; error?: string }> {
+  return new Promise((resolve) => getSocket().emit('session:configure', { rounds }, (r) => resolve(r.ok ? { ok: true } : { ok: false, error: r.error })));
+}
+
 export function startMatch(force: boolean): Promise<{ ok: boolean; error?: string }> {
   return new Promise((resolve) => getSocket().emit('lobby:start', { force }, (r) => resolve(r.ok ? { ok: true } : { ok: false, error: r.error })));
 }
 
 export function requestRematch(): Promise<{ ok: boolean; error?: string }> {
   return new Promise((resolve) => getSocket().emit('room:rematch', (r) => resolve(r.ok ? { ok: true } : { ok: false, error: r.error })));
+}
+
+/** Read-only view of the store (debug hook for tests and support). */
+export function getStoreState(): Readonly<StoreState> {
+  return state;
 }
 
 export function clearKicked(): void {

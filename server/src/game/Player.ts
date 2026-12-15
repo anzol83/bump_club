@@ -30,6 +30,8 @@ export class Player {
   dashes = 0;
   eliminatedAtMs: number | null = null;
   placement = 0;
+  /** Left the room mid-round (forfeit) — no placement points. */
+  leftRoom = false;
 
   constructor(
     readonly id: string,

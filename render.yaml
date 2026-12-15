@@ -14,3 +14,11 @@ services:
         value: production
       - key: CLIENT_URL
         sync: false # set in the dashboard, e.g. https://bump-club.vercel.app
+      # Sessions survive restarts/redeploys only with external storage (Render's free disk is wiped).
+      # Create a free Upstash Redis database, then set these three in the dashboard:
+      - key: SESSION_STORE
+        value: upstash
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false

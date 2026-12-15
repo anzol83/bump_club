@@ -27,6 +27,8 @@ export function createLimits() {
     dash: new TokenBucket(4, 3),
     action: new TokenBucket(8, 2), // create / join / ready / start / rematch
     ping: new TokenBucket(5, 2),
+    active: new TokenBucket(3, 1), // "I'm back" taps
+
     strikes: 0,
   };
 }

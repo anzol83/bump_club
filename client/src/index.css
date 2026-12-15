@@ -149,3 +149,10 @@ body {
 .countdown[data-visible='true'] {
   animation: var(--animate-pop);
 }
+
+/* Settings sheet: opacity slider in the accent colour, with a comfortable touch target. */
+.settings-range {
+  accent-color: var(--color-accent);
+  height: 28px;
+  cursor: pointer;
+}
