@@ -1,7 +1,21 @@
 import type { PlayerShape } from '../types/protocol';
 
-/** Unit-radius polygon vertices for each character shape (null = circle). Angle 0 points "forward". */
-export function shapeVertices(shape: PlayerShape): Array<[number, number]> | null {
+const vertexCache = new Map<PlayerShape, ReadonlyArray<readonly [number, number]> | null>();
+
+/**
+ * Unit-radius polygon vertices for each character shape (null = circle). Angle 0 points "forward".
+ * Computed once per shape and shared (the renderer asks for them for every player, every frame).
+ */
+export function shapeVertices(shape: PlayerShape): ReadonlyArray<readonly [number, number]> | null {
+  let v = vertexCache.get(shape);
+  if (v === undefined) {
+    v = buildVertices(shape);
+    vertexCache.set(shape, v);
+  }
+  return v;
+}
+
+function buildVertices(shape: PlayerShape): Array<[number, number]> | null {
   const poly = (n: number, rot = 0, r = 1) =>
     Array.from({ length: n }, (_, i) => {
       const a = rot + (i / n) * Math.PI * 2;
@@ -44,12 +58,14 @@ export function traceShape(ctx: CanvasRenderingContext2D, shape: PlayerShape, x:
   }
   const cos = Math.cos(angle);
   const sin = Math.sin(angle);
-  verts.forEach(([vx, vy], i) => {
+  for (let i = 0; i < verts.length; i++) {
+    const vx = verts[i][0];
+    const vy = verts[i][1];
     const px = x + (vx * cos - vy * sin) * r;
     const py = y + (vx * sin + vy * cos) * r;
     if (i === 0) ctx.moveTo(px, py);
     else ctx.lineTo(px, py);
-  });
+  }
   ctx.closePath();
 }
 

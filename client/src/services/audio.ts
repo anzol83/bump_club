@@ -16,9 +16,27 @@ let sfxBus: GainNode | null = null;
 let musicWanted = false;
 let music: MusicLoop | null = null;
 
-const stats = { sfxPlayed: 0, musicStarts: 0, musicStops: 0 };
+const stats = { sfxPlayed: 0, musicStarts: 0, musicStops: 0, resumes: 0, suspends: 0 };
 
 const hasWindow = typeof window !== 'undefined';
+
+/**
+ * Outside a room the context is only kept awake briefly after an unlock or a sound (a settings
+ * toggle's click, say), then suspended so the audio thread stops rendering silence.
+ */
+const IDLE_GRACE_MS = 2000;
+/** After leaving a room: long enough for the music's 80 ms fade-out and a Leave click to finish. */
+const LEAVE_GRACE_MS = 400;
+/** A sound asked for while a resume is in flight is queued (it plays the moment the context runs) only this soon after the resume began. */
+const RESUME_QUEUE_MS = 300;
+
+/** Keep the context running until this time even outside a room (performance.now() ms). */
+let holdUntil = 0;
+/** State the most recently issued resume()/suspend() leads to, while it is in flight; null when settled. */
+let target: 'running' | 'suspended' | null = null;
+let opSeq = 0;
+let opStartedAt = 0;
+let idleTimer: ReturnType<typeof setTimeout> | null = null;
 
 function AudioCtor(): typeof AudioContext | undefined {
   if (!hasWindow) return undefined;
@@ -28,6 +46,8 @@ function AudioCtor(): typeof AudioContext | undefined {
 function pageHidden(): boolean {
   return typeof document !== 'undefined' && document.visibilityState === 'hidden';
 }
+
+const now = () => performance.now();
 
 // ---------------------------------------------------------------------------------------------
 // Context lifecycle
@@ -41,7 +61,7 @@ export function unlockAudio(): void {
   const s = getSettings();
   if (!s.sfx && !s.music) return;
   try {
-    if (!ctx) {
+    if (!ctx || ctx.state === 'closed') {
       const AC = AudioCtor();
       if (!AC) return;
       ctx = new AC();
@@ -49,24 +69,101 @@ export function unlockAudio(): void {
       sfxBus.gain.value = 0.35;
       sfxBus.connect(ctx.destination);
       ctx.onstatechange = () => reconcileMusic();
+      target = null;
     }
-    if (ctx.state === 'suspended') void ctx.resume().then(reconcileMusic, () => {});
   } catch {
     ctx = null;
     sfxBus = null;
+    return;
   }
-  reconcileMusic();
+  // A gesture outside a room (e.g. a settings toggle) keeps audio awake long enough for its own sound.
+  holdUntil = Math.max(holdUntil, now() + IDLE_GRACE_MS);
+  syncContext(); // resume() is issued synchronously, i.e. still inside the gesture (iOS needs that)
 }
 
 /** Room screens call this on mount (true) and unmount (false). Music only ever plays inside a room. */
 export function setMusicWanted(on: boolean): void {
+  if (musicWanted && !on) holdUntil = Math.max(holdUntil, now() + LEAVE_GRACE_MS);
   musicWanted = on;
-  reconcileMusic();
+  syncContext();
+}
+
+/** Should the context be running right now? In a room, or briefly after a gesture/sound elsewhere; never while hidden or with all audio off. */
+function contextWanted(): boolean {
+  const s = getSettings();
+  return (s.sfx || s.music) && !pageHidden() && (musicWanted || now() < holdUntil);
+}
+
+/**
+ * Bring the context to the state it should be in. Each call issues at most one resume()/suspend(),
+ * and only when the state the last issued call leads to differs from what is wanted. Web Audio
+ * runs these calls in the order they were made, so the last one wins and there is nothing to race.
+ */
+function syncContext(): void {
+  reconcileMusic(); // stop the loop first when leaving, hiding or switching music off
+  const c = ctx;
+  if (!c || c.state === 'closed') return;
+  const effective = target ?? (c.state === 'running' ? 'running' : 'suspended');
+  const want = contextWanted();
+  if (want && effective !== 'running') issue(c, 'running');
+  else if (!want && effective === 'running') issue(c, 'suspended');
+  armIdleTimer();
+}
+
+function issue(c: AudioContext, to: 'running' | 'suspended'): void {
+  const seq = ++opSeq;
+  target = to;
+  opStartedAt = now();
+  let p: Promise<void>;
+  try {
+    if (to === 'running') {
+      stats.resumes++;
+      p = c.resume();
+    } else {
+      stats.suspends++;
+      p = c.suspend();
+    }
+  } catch (e) {
+    p = Promise.reject(e);
+  }
+  const settle = (ok: boolean) => {
+    if (seq !== opSeq || c !== ctx) return; // a later call superseded this one
+    target = null;
+    // A resume the browser refused (e.g. needs a fresh gesture): drop sounds queued behind it so they
+    // can't all play late. The next gesture, visibility change or room entry tries again.
+    if (!ok && to === 'running') dropQueuedSfx(c);
+    reconcileMusic();
+    armIdleTimer();
+  };
+  p.then(
+    () => settle(true),
+    () => settle(false),
+  );
+}
+
+function dropQueuedSfx(c: AudioContext): void {
+  try {
+    sfxBus?.disconnect();
+    sfxBus = c.createGain();
+    sfxBus.gain.value = 0.35;
+    sfxBus.connect(c.destination);
+  } catch {
+    /* context unusable; unlockAudio() will replace it */
+  }
+}
+
+/** Outside a room, re-check once the hold expires so the context gets suspended. */
+function armIdleTimer(): void {
+  if (idleTimer) clearTimeout(idleTimer);
+  idleTimer = null;
+  if (!ctx || musicWanted || target === 'suspended') return;
+  const wait = holdUntil - now();
+  if (wait > 0) idleTimer = setTimeout(syncContext, wait + 20);
 }
 
 /** Start or stop the loop so it matches: wanted by a screen, enabled in settings, page visible, context running. */
 function reconcileMusic(): void {
-  const shouldPlay = musicWanted && getSettings().music && !pageHidden() && !!ctx && ctx.state === 'running';
+  const shouldPlay = musicWanted && getSettings().music && !pageHidden() && !!ctx && ctx.state === 'running' && target !== 'suspended';
   if (shouldPlay && !music) {
     music = new MusicLoop(ctx!);
     music.start();
@@ -79,20 +176,22 @@ function reconcileMusic(): void {
 }
 
 if (hasWindow && typeof window.addEventListener === 'function') {
-  // Any first interaction anywhere unlocks audio (e.g. someone who refreshed straight into a room).
+  // Any first interaction anywhere unlocks audio (e.g. someone who refreshed straight into a room);
+  // inside a room any tap/key also wakes a context the browser suspended (iOS interruptions).
+  // Outside a room, taps don't wake it: the buttons that make sounds unlock it themselves.
   const onGesture = () => {
-    if (!ctx || ctx.state !== 'running') unlockAudio();
+    if (!ctx || (musicWanted && ctx.state !== 'running')) unlockAudio();
   };
   window.addEventListener('pointerdown', onGesture, { capture: true, passive: true });
   window.addEventListener('keydown', onGesture, { capture: true });
-  document.addEventListener('visibilitychange', reconcileMusic);
-  // Settings changes apply at once. (Unlocking happens in the click handlers, never from here,
-  // so a settings change can't create an AudioContext outside a user gesture.)
-  subscribeSettings(() => reconcileMusic());
+  document.addEventListener('visibilitychange', syncContext);
+  // Settings changes apply at once. (Creating the context happens in the click handlers, never from
+  // here, so a settings change can't create an AudioContext outside a user gesture.)
+  subscribeSettings(() => syncContext());
 }
 
 /** Read-only counters for tests and debugging. */
-export function audioDebug(): { context: AudioContextState | 'none'; musicPlaying: boolean; musicWanted: boolean; sfxPlayed: number; musicStarts: number; musicStops: number } {
+export function audioDebug(): { context: AudioContextState | 'none'; musicPlaying: boolean; musicWanted: boolean; sfxPlayed: number; musicStarts: number; musicStops: number; resumes: number; suspends: number } {
   return { context: ctx?.state ?? 'none', musicPlaying: !!music, musicWanted, ...stats };
 }
 
@@ -101,7 +200,15 @@ export function audioDebug(): { context: AudioContextState | 'none'; musicPlayin
 // ---------------------------------------------------------------------------------------------
 
 function sfxReady(): AudioContext | null {
-  if (!getSettings().sfx || !ctx || !sfxBus || ctx.state !== 'running') return null;
+  if (!getSettings().sfx || !ctx || !sfxBus) return null;
+  const running = ctx.state === 'running' && target !== 'suspended';
+  // Just unlocked by this same click: schedule now, it sounds as soon as resume() completes.
+  const resuming = target === 'running' && now() - opStartedAt < RESUME_QUEUE_MS;
+  if (!running && !resuming) return null;
+  if (!musicWanted) {
+    holdUntil = Math.max(holdUntil, now() + IDLE_GRACE_MS);
+    armIdleTimer();
+  }
   return ctx;
 }
 

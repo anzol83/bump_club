@@ -20,7 +20,7 @@ function Sheet({ labelledBy, children, wide = false, testId }: { labelledBy: str
   const ref = useRef<HTMLElement>(null);
   useEffect(() => ref.current?.querySelector<HTMLElement>('h2')?.focus(), []);
   return (
-    <div className="absolute inset-0 z-30 flex items-end justify-center bg-bg/75 backdrop-blur-[2px] animate-fade sm:items-center sm:p-6">
+    <div className="absolute inset-0 z-30 flex items-end justify-center bg-bg/85 animate-fade sm:items-center sm:p-6">
       <section
         ref={ref}
         role="dialog"

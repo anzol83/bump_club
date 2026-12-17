@@ -27,6 +27,8 @@ export class InputController {
   private pending: ReturnType<typeof setTimeout> | null = null;
   private heartbeat: ReturnType<typeof setInterval>;
   private enabled = true;
+  /** An input change happened while offline and hasn't reached the server yet. */
+  private owed = false;
 
   constructor(
     private readonly socket: GameSocket,
@@ -37,7 +39,7 @@ export class InputController {
     window.addEventListener('blur', this.clear);
     document.addEventListener('visibilitychange', this.handleVisibility);
     this.heartbeat = setInterval(() => {
-      if (this.lastSent[0] !== 0 || this.lastSent[1] !== 0) this.send(true);
+      if (this.owed || this.lastSent[0] !== 0 || this.lastSent[1] !== 0) this.send(true);
     }, HEARTBEAT_MS);
   }
 
@@ -48,7 +50,7 @@ export class InputController {
     document.removeEventListener('visibilitychange', this.handleVisibility);
     clearInterval(this.heartbeat);
     if (this.pending) clearTimeout(this.pending);
-    this.socket.emit('game:input', { x: 0, y: 0 });
+    if (this.socket.connected) this.socket.emit('game:input', { x: 0, y: 0 });
   }
 
   setEnabled(on: boolean): void {
@@ -64,7 +66,7 @@ export class InputController {
 
   dash(): void {
     if (!this.enabled) return;
-    this.socket.emit('game:dash');
+    if (this.socket.connected) this.socket.emit('game:dash'); // never queued: see send()
     this.onDash();
   }
 
@@ -124,6 +126,14 @@ export class InputController {
       clearTimeout(this.pending);
       this.pending = null;
     }
+    // While the connection is down, send nothing rather than let socket.io queue it: the queued
+    // backlog is flushed all at once on reconnect, the server's rate limit treats that as flooding
+    // and drops the socket. After reconnecting, the heartbeat re-sends the current input.
+    if (!this.socket.connected) {
+      this.owed = true;
+      return;
+    }
+    this.owed = false;
     const [x, y] = this.vector();
     const qx = Math.round(x * 100) / 100;
     const qy = Math.round(y * 100) / 100;

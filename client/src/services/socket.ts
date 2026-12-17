@@ -23,6 +23,9 @@ export function getSocket(): GameSocket {
   if (!socket) {
     socket = io(SERVER_URL, {
       transports: ['websocket', 'polling'],
+      // If WebSocket can't connect (some workplace / public networks block it), fall back to
+      // long-polling instead of retrying WebSocket forever.
+      tryAllTransports: true,
       autoConnect: true,
       reconnection: true,
       reconnectionDelay: 500,

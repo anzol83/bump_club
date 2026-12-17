@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
-import { getSocket } from './socket';
+import { getSocket, type GameSocket } from './socket';
+import { installLinkCheck, NO_RESPONSE, sendRequest } from './connectionGuards';
 import { gameFeed } from '../game/SnapshotBuffer';
 import { clearToasts, pushToast } from './toasts';
 import type { JoinSuccess, MatchResults, RoomNotice, RoomState } from '../types/protocol';
@@ -59,6 +60,7 @@ function writeSession(s: Session | null): void {
 
 let initialised = false;
 
+
 /** Wire socket listeners once. Safe to call repeatedly. */
 export function initRoomStore(): void {
   if (initialised) return;
@@ -77,15 +79,7 @@ export function initRoomStore(): void {
   socket.on('disconnect', () => set({ connection: state.room ? 'reconnecting' : 'connecting' }));
   socket.io.on('reconnect_attempt', () => set({ connection: 'reconnecting' }));
 
-  // Switching tabs never leaves the room. But a phone may suspend the page long enough for the
-  // connection to drop; when the page is visible again, reconnect straight away instead of waiting
-  // for the next back-off attempt (the 'connect' handler above then reclaims the seat).
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !socket.connected) socket.connect();
-  });
-  window.addEventListener('online', () => {
-    if (!socket.connected) socket.connect();
-  });
+  installLinkCheck(socket);
 
   // AFK is cleared by real game input during a round. Outside a round, any tap/key says "I'm here".
   let lastActive = 0;
@@ -162,21 +156,17 @@ function onJoined(res: JoinSuccess): Result {
   return { ok: true, code: res.room.code };
 }
 
-function withTimeout<T>(p: Promise<T>, ms = 8000): Promise<T | { ok: false; error: string }> {
-  return Promise.race([p, new Promise<{ ok: false; error: string }>((r) => setTimeout(() => r({ ok: false, error: 'Server did not respond — check your connection' }), ms))]);
-}
-
 type AckResult<T> = ({ ok: true } & T) | { ok: false; error: string };
 
+const request = <T extends { ok: boolean }>(send: (socket: GameSocket, ack: (r: T) => void) => void) => sendRequest<T>(getSocket(), send);
+
 export async function createRoom(name: string): Promise<Result> {
-  const socket = getSocket();
-  const res = await withTimeout(new Promise<AckResult<JoinSuccess>>((resolve) => socket.emit('room:create', { name }, resolve)));
+  const res = await request<AckResult<JoinSuccess>>((socket, ack) => socket.emit('room:create', { name }, ack));
   return res.ok ? onJoined(res) : { ok: false, error: res.error };
 }
 
 export async function joinRoom(code: string, name: string): Promise<Result> {
-  const socket = getSocket();
-  const res = await withTimeout(new Promise<AckResult<JoinSuccess>>((resolve) => socket.emit('room:join', { code, name }, resolve)));
+  const res = await request<AckResult<JoinSuccess>>((socket, ack) => socket.emit('room:join', { code, name }, ack));
   return res.ok ? onJoined(res) : { ok: false, error: res.error };
 }
 
@@ -184,14 +174,11 @@ export async function joinRoom(code: string, name: string): Promise<Result> {
 export async function resumeRoom(code: string): Promise<boolean> {
   const session = readSession();
   if (!session || session.code !== code) return false;
-  const socket = getSocket();
-  const res = await withTimeout(
-    new Promise<AckResult<JoinSuccess & { results: MatchResults | null }>>((resolve) =>
-      socket.emit('room:resume', { code: session.code, playerId: session.playerId, token: session.token }, resolve),
-    ),
+  const res = await request<AckResult<JoinSuccess & { results: MatchResults | null }>>((socket, ack) =>
+    socket.emit('room:resume', { code: session.code, playerId: session.playerId, token: session.token }, ack),
   );
   if (!res.ok) {
-    if (res.error !== 'Server did not respond — check your connection') {
+    if (res.error !== NO_RESPONSE) {
       writeSession(null);
       if (state.room?.code === code) set({ room: null, playerId: null, results: null, kicked: 'Your seat in this room expired' });
     }
@@ -217,16 +204,19 @@ export function setReady(ready: boolean): void {
 }
 
 /** Host only, lobby only. The server validates (10, 20 or 30). */
-export function configureSession(rounds: number): Promise<{ ok: boolean; error?: string }> {
-  return new Promise((resolve) => getSocket().emit('session:configure', { rounds }, (r) => resolve(r.ok ? { ok: true } : { ok: false, error: r.error })));
+type Ack = { ok: true } | { ok: false; error: string };
+const plain = (r: Ack): { ok: boolean; error?: string } => (r.ok ? { ok: true } : { ok: false, error: r.error });
+
+export async function configureSession(rounds: number): Promise<{ ok: boolean; error?: string }> {
+  return plain(await request<Ack>((socket, ack) => socket.emit('session:configure', { rounds }, ack)));
 }
 
-export function startMatch(force: boolean): Promise<{ ok: boolean; error?: string }> {
-  return new Promise((resolve) => getSocket().emit('lobby:start', { force }, (r) => resolve(r.ok ? { ok: true } : { ok: false, error: r.error })));
+export async function startMatch(force: boolean): Promise<{ ok: boolean; error?: string }> {
+  return plain(await request<Ack>((socket, ack) => socket.emit('lobby:start', { force }, ack)));
 }
 
-export function requestRematch(): Promise<{ ok: boolean; error?: string }> {
-  return new Promise((resolve) => getSocket().emit('room:rematch', (r) => resolve(r.ok ? { ok: true } : { ok: false, error: r.error })));
+export async function requestRematch(): Promise<{ ok: boolean; error?: string }> {
+  return plain(await request<Ack>((socket, ack) => socket.emit('room:rematch', ack)));
 }
 
 /** Read-only view of the store (debug hook for tests and support). */

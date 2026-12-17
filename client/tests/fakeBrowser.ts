@@ -74,7 +74,14 @@ class FakeSource extends FakeNode {
 
 export class FakeAudioContext {
   static instances: FakeAudioContext[] = [];
+  /**
+   * Test knobs. delayMs > 0 makes resume()/suspend() settle asynchronously (like real browsers),
+   * applying the state change when they settle; rejectResume makes resume() fail (autoplay refusal).
+   */
+  static delayMs = 0;
+  static rejectResume = false;
   state: AudioContextState = 'suspended';
+  ops: string[] = [];
   sampleRate = 8000;
   destination = { kind: 'destination' };
   onstatechange: (() => void) | null = null;
@@ -87,9 +94,25 @@ export class FakeAudioContext {
     return (performance.now() - this.t0) / 1000;
   }
   resume() {
-    this.state = 'running';
-    this.onstatechange?.();
-    return Promise.resolve();
+    this.ops.push('resume');
+    if (FakeAudioContext.rejectResume) return Promise.reject(new Error('NotAllowedError'));
+    return this.settle('running');
+  }
+  suspend() {
+    this.ops.push('suspend');
+    return this.settle('suspended');
+  }
+  private settle(to: AudioContextState): Promise<void> {
+    const apply = () => {
+      if (this.state === to) return;
+      this.state = to;
+      this.onstatechange?.();
+    };
+    if (FakeAudioContext.delayMs <= 0) {
+      apply();
+      return Promise.resolve();
+    }
+    return new Promise((r) => setTimeout(() => (apply(), r()), FakeAudioContext.delayMs));
   }
   createGain() {
     return new FakeGain(this);
