@@ -39,7 +39,9 @@ export function ArenaPreview() {
       return { x: Math.cos(t) * 0.5, y: Math.sin(t) * 0.5, vx: 0, vy: 0, a: t + Math.PI, dash: 0, cool: 0.5 + i * 0.4, alpha: 1, ...b };
     });
     const rings: Array<{ x: number; y: number; t: number; c: string }> = [];
+    /** Pending animation frame, 0 when none. There is only ever one loop per mounted preview. */
     let raf = 0;
+    let disposed = false;
     let last = performance.now();
     let visible = true;
     let size = 0;
@@ -54,12 +56,21 @@ export function ArenaPreview() {
     resize();
     const ro = new ResizeObserver(resize);
     ro.observe(canvas);
+    // Start the loop only if it isn't already running (the first visibility callback used to start a
+    // second loop next to the initial one, and only one of them was ever cancelled).
+    const start = () => {
+      if (raf !== 0 || disposed || reduced) return;
+      last = performance.now();
+      raf = requestAnimationFrame(loop);
+    };
+    const stop = () => {
+      if (raf !== 0) cancelAnimationFrame(raf);
+      raf = 0;
+    };
     const io = new IntersectionObserver(([e]) => {
       visible = e.isIntersecting;
-      if (visible && !reduced) {
-        last = performance.now();
-        raf = requestAnimationFrame(loop);
-      }
+      if (visible) start();
+      else stop();
     });
     io.observe(canvas);
 
@@ -177,7 +188,8 @@ export function ArenaPreview() {
     }
 
     function loop(now: number) {
-      if (!visible) return;
+      raf = 0;
+      if (!visible || disposed) return;
       const dt = Math.min(0.033, (now - last) / 1000);
       last = now;
       step(dt);
@@ -186,9 +198,10 @@ export function ArenaPreview() {
     }
 
     if (reduced) draw();
-    else raf = requestAnimationFrame(loop);
+    else start();
     return () => {
-      cancelAnimationFrame(raf);
+      disposed = true;
+      stop();
       ro.disconnect();
       io.disconnect();
     };
