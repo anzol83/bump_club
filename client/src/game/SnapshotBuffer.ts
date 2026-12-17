@@ -25,6 +25,8 @@ export interface TimedEvent {
 
 type EventListener = (evt: GameEvent) => void;
 
+const NO_EVENTS: readonly GameEvent[] = Object.freeze([]);
+
 /**
  * Collects snapshots & events from the server at all times (even before the game view mounts),
  * and produces smoothly interpolated state for the renderer.
@@ -74,7 +76,8 @@ class GameFeed {
   }
 
   /** Pop events whose time has come. */
-  drainEvents(now: number): GameEvent[] {
+  drainEvents(now: number): readonly GameEvent[] {
+    if (!this.events.length || this.events[0].playAt > now) return NO_EVENTS; // the usual case: no new array per frame
     const due: GameEvent[] = [];
     let i = 0;
     while (i < this.events.length && this.events[i].playAt <= now) due.push(this.events[i++].evt);
@@ -103,10 +106,9 @@ class GameFeed {
 
     const span = b.t - a.t;
     const k = span > 0 ? Math.min(1, Math.max(0, (renderT - a.t) / span)) : 1;
-    const byId = new Map(a.p.map((p) => [p.i, p]));
-
-    const players: InterpPlayer[] = b.p.map((pb) => {
-      const pa = byId.get(pb.i);
+    // Snapshots list players in the same order, so match by index and only search if it differs.
+    const players: InterpPlayer[] = b.p.map((pb, j) => {
+      const pa = a.p[j]?.i === pb.i ? a.p[j] : a.p.find((q) => q.i === pb.i);
       if (!pa || a === b) return { ...pb, stale: a === b };
       return {
         ...pb,

@@ -26,7 +26,7 @@ export function SettingsButton({ className = '', onOpenChange }: { className?: s
         aria-label="Settings"
         aria-haspopup="dialog"
         title="Settings"
-        className={`grid size-10 place-items-center rounded-full text-muted transition-colors hover:bg-surface hover:text-ink ${className}`}
+        className={`grid size-10 shrink-0 place-items-center rounded-full text-muted transition-colors hover:bg-surface hover:text-ink ${className}`}
       >
         <SettingsIcon size={18} />
       </button>

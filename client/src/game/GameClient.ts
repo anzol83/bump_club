@@ -110,6 +110,8 @@ export class GameClient {
   private resizeObs: ResizeObserver;
   private lastState: InterpState | null = null;
   private fontFamily = getComputedStyle(document.body).fontFamily || 'sans-serif';
+  private labelFontPx = -1;
+  private labelFont = '';
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -358,7 +360,8 @@ export class GameClient {
       this.hud.timer.textContent = timer;
     }
 
-    const alive = state.players.filter((p) => p.e).length;
+    let alive = 0;
+    for (const p of state.players) if (p.e) alive++;
     const aliveText = `${alive}/${state.players.length}`;
     if (aliveText !== this.lastAliveText && this.hud.alive) {
       this.lastAliveText = aliveText;
@@ -374,8 +377,12 @@ export class GameClient {
     }
   }
 
-  private toScreen(x: number, y: number): [number, number] {
-    return [this.cx + x * this.scale, this.cy + y * this.scale];
+  // World → screen (CSS px). Two scalar helpers instead of a returned tuple: no per-call allocation.
+  private sx(x: number): number {
+    return this.cx + x * this.scale;
+  }
+  private sy(y: number): number {
+    return this.cy + y * this.scale;
   }
 
   private draw(state: InterpState | null, now: number, dt: number): void {
@@ -407,7 +414,8 @@ export class GameClient {
       if (!info) continue;
       for (const pt of trail) {
         const age = (now - pt.t) / 160;
-        const [sx, sy] = this.toScreen(pt.x, pt.y);
+        const sx = this.sx(pt.x);
+        const sy = this.sy(pt.y);
         ctx.globalAlpha = (1 - age) * 0.28;
         ctx.fillStyle = info.color;
         traceShape(ctx, info.shape, sx, sy, pr * (1 - age * 0.3), pt.a);
@@ -420,29 +428,39 @@ export class GameClient {
     ctx.fillStyle = 'rgba(0,0,0,0.35)';
     for (const p of state.players) {
       if (!p.e) continue;
-      const [sx, sy] = this.toScreen(p.x, p.y);
+      const sx = this.sx(p.x);
+      const sy = this.sy(p.y);
       ctx.beginPath();
       ctx.ellipse(sx, sy + pr * 0.55, pr * 0.95, pr * 0.42, 0, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    // Draw others first, local player on top
-    const ordered = [...state.players].sort((a, b) => (a.i === this.myId ? 1 : 0) - (b.i === this.myId ? 1 : 0));
-    for (const p of ordered) if (p.e) this.drawPlayer(p, now, pr);
+    // Draw others first, local player on top (two passes instead of copying + sorting every frame)
+    let mine: InterpPlayer | null = null;
+    for (const p of state.players) {
+      if (p.i === this.myId) mine = p;
+      else if (p.e) this.drawPlayer(p, now, pr);
+    }
+    if (mine?.e) this.drawPlayer(mine, now, pr);
 
     this.drawGhosts(now, pr);
     this.drawEffects(now, dt);
 
     // Name labels on top of everything
     const fontPx = Math.max(10, Math.min(13, 13 * s * 1.6));
-    ctx.font = `600 ${fontPx}px ${this.fontFamily}`;
+    if (fontPx !== this.labelFontPx) {
+      this.labelFontPx = fontPx;
+      this.labelFont = `600 ${fontPx}px ${this.fontFamily}`;
+    }
+    ctx.font = this.labelFont;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
     for (const p of state.players) {
       if (!p.e) continue;
       const info = this.players.get(p.i);
       if (!info) continue;
-      const [sx, sy] = this.toScreen(p.x, p.y);
+      const sx = this.sx(p.x);
+      const sy = this.sy(p.y);
       const mine = p.i === this.myId;
       const label = mine ? 'YOU' : info.name;
       ctx.globalAlpha = p.dc ? 0.5 : 1;
@@ -522,7 +540,8 @@ export class GameClient {
     const info = this.players.get(p.i);
     if (!info) return;
     const { ctx } = this;
-    const [sx, sy] = this.toScreen(p.x, p.y);
+    const sx = this.sx(p.x);
+    const sy = this.sy(p.y);
     const mine = p.i === this.myId;
     const flashing = (this.flashes.get(p.i) ?? 0) > now;
 
@@ -564,7 +583,7 @@ export class GameClient {
     const ey = pr * 0.26;
     const er = Math.max(1.5, pr * 0.15);
     ctx.fillStyle = COLORS.bg;
-    for (const side of [-1, 1]) {
+    for (let side = -1; side <= 1; side += 2) {
       ctx.beginPath();
       if (p.k) {
         // dizzy "x" eyes while knocked
@@ -585,26 +604,38 @@ export class GameClient {
 
   private drawGhosts(now: number, pr: number): void {
     const { ctx } = this;
-    this.ghosts = this.ghosts.filter((g) => now - g.t0 < 650);
-    for (const g of this.ghosts) {
+    // Expired entries are dropped in place while drawing (no new array per frame).
+    const ghosts = this.ghosts;
+    let kept = 0;
+    for (let i = 0; i < ghosts.length; i++) {
+      const g = ghosts[i];
+      if (now - g.t0 >= 650) continue;
+      ghosts[kept++] = g;
       const t = (now - g.t0) / 650;
-      const [sx, sy] = this.toScreen(g.x, g.y);
+      const sx = this.sx(g.x);
+      const sy = this.sy(g.y);
       ctx.globalAlpha = 1 - t;
       ctx.fillStyle = g.info.color;
       traceShape(ctx, g.info.shape, sx, sy, pr * (1 - t * 0.85), g.angle + (this.opts.reducedMotion ? 0 : t * 6));
       ctx.fill();
       ctx.globalAlpha = 1;
     }
+    ghosts.length = kept;
   }
 
   private drawEffects(now: number, dt: number): void {
     const { ctx } = this;
     const s = this.scale;
-    this.rings = this.rings.filter((r) => now - r.t0 < r.life);
-    for (const r of this.rings) {
+    const rings = this.rings;
+    let kept = 0;
+    for (let i = 0; i < rings.length; i++) {
+      const r = rings[i];
+      if (now - r.t0 >= r.life) continue;
+      rings[kept++] = r;
       const t = (now - r.t0) / r.life;
       const ease = 1 - (1 - t) * (1 - t);
-      const [sx, sy] = this.toScreen(r.x, r.y);
+      const sx = this.sx(r.x);
+      const sy = this.sy(r.y);
       ctx.globalAlpha = 1 - t;
       ctx.strokeStyle = r.color;
       ctx.lineWidth = r.width * (1 - t * 0.6);
@@ -612,19 +643,26 @@ export class GameClient {
       ctx.arc(sx, sy, (r.r0 + (r.r1 - r.r0) * ease) * s, 0, Math.PI * 2);
       ctx.stroke();
     }
-    this.particles = this.particles.filter((p) => now - p.t0 < p.life);
+    rings.length = kept;
+    const particles = this.particles;
+    kept = 0;
     const damp = Math.exp(-5 * dt);
-    for (const p of this.particles) {
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      if (now - p.t0 >= p.life) continue;
+      particles[kept++] = p;
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       p.vx *= damp;
       p.vy *= damp;
       const t = (now - p.t0) / p.life;
-      const [sx, sy] = this.toScreen(p.x, p.y);
+      const sx = this.sx(p.x);
+      const sy = this.sy(p.y);
       ctx.globalAlpha = 1 - t;
       ctx.fillStyle = p.color;
       ctx.fillRect(sx - p.size / 2, sy - p.size / 2, p.size, p.size);
     }
+    particles.length = kept;
     ctx.globalAlpha = 1;
     for (const [id, until] of this.flashes) if (until < now) this.flashes.delete(id);
   }

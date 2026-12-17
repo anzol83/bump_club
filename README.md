@@ -132,7 +132,7 @@ npm test                   # server: everything below (~3 min)
 npm run test:unit --prefix server         # scoring, session, room state machine, stores (~10 s)
 npm run test:integration --prefix server  # multiplayer regression with real Socket.IO clients (~100 s)
 npm run test:sessions --prefix server     # full 10-round session, reconnects, AFK, restart persistence (~60 s)
-npm test --prefix client   # settings persistence, audio on/off + cleanup, joystick maths vs real server physics
+npm test --prefix client   # settings, audio on/off + AudioContext lifecycle, joystick maths, render loop + frame drawing, input while offline, request/link-check guards
 ```
 
 - **Unit** (`server/tests/unit/`): round scoring on the real `GameEngine` (3/2/0, +1 per KO, worked examples, no credit for walk-offs / shrinking edge / late falls / leaving, no double credit); `Session` (10/20/30 only, accumulation, in-order exactly-once rounds, ranking and tie-breaks, reset, JSON round-trip); `Room` state machine (host-only config, round loop timing, no extra round, pause/resume, seat expiry, host handoff + recovery, AFK, restart restore, tokens hashed); stores (file atomic write, Upstash REST against a local fake, config fallbacks).
@@ -148,9 +148,14 @@ pip install playwright && python -m playwright install chromium
 python e2e/session_browser_test.py   # full 10-round session: lobby, AFK label, hidden tab, results, final (needs AFK_AFTER_MS=6000)
 python e2e/browser_test.py           # 1v1 + 4 players (2 desktop, iPhone portrait, Pixel landscape), leave/rejoin, refresh, host leaves
 python e2e/v2_features_test.py       # settings, audio, joystick sizes/opacity, multi-touch, rotation, round results on phones
+python e2e/render_loop_browser_test.py  # game canvas: ~60 draws/s while live (also on high-refresh), stops between rounds
+python e2e/arena_preview_loop_test.py   # home-page preview: exactly one animation loop, none left after leaving
+python e2e/stage1_overlay_audio_test.py # overlays without backdrop blur; AudioContext suspended when hidden / out of a room
 ```
 
-(The script expects Chrome at `/usr/bin/google-chrome`. Change `executable_path` or remove it to use Playwright's Chromium.)
+`e2e/connection_reliability_test.py` runs its own server on :3002 behind a TCP proxy on :3001 that it cuts, black-holes and filters (WebSockets blocked, join while offline, network drop mid-round, dead connection after the background). Stop the :3001 server above first, keep the client preview (built for :3001), then `python e2e/connection_reliability_test.py`.
+
+(The scripts expect Chrome at `/usr/bin/google-chrome`. Change `executable_path` or remove it to use Playwright's Chromium.)
 
 ---
 
@@ -284,6 +289,7 @@ client/src/
 - **KO credit window:** a player who walks off on their own within 1 second of being dashed still credits the dasher.
 - **2nd place in a 1v1** is worth +2 for the loser (it follows the table: 2nd place = +2). If one opponent leaves a duel mid-round, that round is not scored and the session ends.
 - **Joining mid-session** isn't possible; new players wait for the next session (the room shows as in progress).
+- **Performance and connection work were measured in desktop Chrome** (emulated phones, CPU slowed 4×, no GPU), not on real iPhones or Android phones. Real-device testing is still needed, particularly iPhone Safari (audio resume after backgrounding, canvas performance) and low-end Android.
 - **Phone suspension** was emulated in Chrome (hidden page + frozen JS); in that emulation the socket stayed connected. A real phone that drops the socket goes through the reconnect path, which is tested at the socket level and with page refreshes, not on a physical phone.
 - **AFK during a round** only clears on real game input; a hidden tab sends only "stop" (zero) vectors, which don't count.
 - **Music** is a single generated loop with on/off only (no volume slider). Settings are per device.
