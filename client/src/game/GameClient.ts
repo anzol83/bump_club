@@ -62,13 +62,27 @@ interface TrailPoint {
   t: number;
 }
 
+/** Draw at most ~60 times a second, whatever the display's refresh rate (60/90/120/144 Hz). */
+const FRAME_INTERVAL_MS = 1000 / 60;
+/** rAF timestamps jitter by a fraction of a ms; without slack a 60 Hz display would drop to 30 fps. */
+const FRAME_SLACK_MS = 1;
+/** After the round stops being live, keep drawing this long so knockout effects and ghosts finish. */
+const SETTLE_MS = 1000;
+
 /**
  * Owns the canvas: interpolation sampling, effects, sounds and drawing.
  * Lives outside React so the 60fps loop never triggers re-renders.
  */
 export class GameClient {
   private ctx: CanvasRenderingContext2D;
+  /** Pending requestAnimationFrame id, 0 when no frame is scheduled. At most one is ever pending. */
   private raf = 0;
+  /** Live (countdown/playing): draw continuously. Not live: settle for SETTLE_MS, draw a final frame, stop. */
+  private live = true;
+  private stopAt = Infinity;
+  private disposed = false;
+  /** Timestamp the 60 fps cap measures from (advanced in whole frame steps to avoid drift). */
+  private lastDrawAt = -Infinity;
   private dpr = 1;
   private width = 0;
   private height = 0;
@@ -111,13 +125,53 @@ export class GameClient {
     this.resize();
     // Sounds/feedback tied to *our* inputs play instantly; world effects wait for the interpolated view.
     this.unsubEvents = gameFeed.onEvent((e) => this.onImmediateEvent(e));
-    this.raf = requestAnimationFrame(this.frame);
+    this.schedule();
   }
 
   dispose(): void {
+    this.disposed = true;
     cancelAnimationFrame(this.raf);
+    this.raf = 0;
     this.resizeObs.disconnect();
     this.unsubEvents();
+  }
+
+  /**
+   * Live = a countdown or a round is on screen, so draw continuously. When the round stops being
+   * live (between-round results, paused, final results), keep drawing for SETTLE_MS so the last
+   * knockout's effects play out, draw one final frame, then stop asking for animation frames.
+   * Only drawing stops: sockets, room state and round transitions don't run in this loop.
+   */
+  setLive(live: boolean): void {
+    if (this.disposed) return;
+    this.live = live;
+    if (live) {
+      this.stopAt = Infinity;
+      this.schedule();
+    } else if (this.stopAt === Infinity) {
+      this.stopAt = performance.now() + SETTLE_MS;
+      this.schedule();
+    }
+  }
+
+  /** True while an animation frame is pending (for tests and debugging). */
+  get isRendering(): boolean {
+    return this.raf !== 0;
+  }
+
+  /** Ask for a frame. Never creates a second loop: if one is already pending, this does nothing. */
+  private schedule(): void {
+    if (this.disposed || this.raf !== 0) return;
+    this.raf = requestAnimationFrame(this.frame);
+  }
+
+  /** Static screen changed size or layout: draw it once more (the loop stays stopped afterwards). */
+  private redrawIfStopped(): void {
+    if (!this.live && this.raf === 0 && !this.disposed) {
+      this.stopAt = performance.now();
+      this.lastDrawAt = -Infinity;
+      this.schedule();
+    }
   }
 
   setPlayers(list: Array<{ id: string } & PlayerInfo>): void {
@@ -127,6 +181,7 @@ export class GameClient {
   setInsets(insets: Insets): void {
     this.insets = insets;
     this.layout();
+    this.redrawIfStopped();
   }
 
   /** Optimistic local feedback when we press dash and our cooldown looks ready. */
@@ -152,6 +207,8 @@ export class GameClient {
     this.canvas.style.width = `${this.width}px`;
     this.canvas.style.height = `${this.height}px`;
     this.layout();
+    // Resizing clears the canvas, so a stopped (static) screen needs one fresh frame.
+    this.redrawIfStopped();
   }
 
   private layout(): void {
@@ -240,7 +297,20 @@ export class GameClient {
   // ---------- frame ----------
 
   private frame = (now: number): void => {
-    this.raf = requestAnimationFrame(this.frame);
+    this.raf = 0;
+    if (this.disposed) return;
+    // Settled after the round ended: draw this final frame and don't ask for another.
+    const finalFrame = !this.live && now >= this.stopAt;
+    if (!finalFrame) this.schedule();
+
+    // 60 fps cap: on 90/120/144 Hz displays, skip callbacks that come too soon after the last draw.
+    const since = now - this.lastDrawAt;
+    if (!finalFrame && since < FRAME_INTERVAL_MS - FRAME_SLACK_MS) return;
+    // Step the reference in whole frame intervals so 90 Hz still averages 60 draws/s; resync after a long gap.
+    this.lastDrawAt =
+      since > FRAME_INTERVAL_MS * 4 ? now : this.lastDrawAt + FRAME_INTERVAL_MS * Math.max(1, Math.floor((since + FRAME_SLACK_MS) / FRAME_INTERVAL_MS));
+
+    // dt is the real time since the previous *drawn* frame, so effects move at the same speed at any cap.
     const dt = Math.min(0.05, (now - this.lastFrame) / 1000);
     this.lastFrame = now;
 

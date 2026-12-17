@@ -102,6 +102,13 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
     // The dash element differs between touch and desktop layouts, so rebuild when that changes.
   }, [playerId, room.matchNumber, reducedMotion, touch]);
 
+  // Draw continuously only while a countdown or round is on screen. Between rounds, when paused and on the
+  // final screen the canvas settles (~1 s for knockout effects), draws a final frame and stops. Declared after
+  // the effect that creates the client so a new round's client gets the current phase straight away.
+  useEffect(() => {
+    clientRef.current?.setLive(inRound);
+  }, [inRound, playerId, room.matchNumber, reducedMotion, touch]);
+
   useEffect(() => {
     clientRef.current?.setPlayers([...room.players, ...s.standings]);
   }, [room.players, s.standings, room.matchNumber, touch]);
