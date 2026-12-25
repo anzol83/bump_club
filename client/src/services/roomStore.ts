@@ -191,6 +191,11 @@ export function noticeText(n: RoomNotice): string | null {
       return 'Paused · waiting for a second player';
     case 'resumed':
       return 'Back on · next round starting';
+    case 'joined':
+      if (mine) return null;
+      return state.room?.phase === 'results' ? `${n.name} joined` : state.room?.phase === 'countdown' || state.room?.phase === 'playing' ? `${n.name} joined · watching until the next round` : `${n.name} joined · plays next round`;
+    case 'round_void':
+      return `Round ${n.round} not scored · nobody left in it to beat · playing it again`;
     case 'session_complete':
       return n.winnerId === state.playerId ? 'Session over · you win!' : `Session over · ${nameOf(n.winnerId)} wins`;
   }

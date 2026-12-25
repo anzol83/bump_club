@@ -37,7 +37,6 @@ export interface Member {
 
 export type RoomError =
   | 'Room is full'
-  | 'Session in progress — wait for it to finish'
   | 'That name is already taken in this room'
   | 'Only the host can do that'
   | 'Not enough players'
@@ -117,6 +116,11 @@ export class Room {
   private roundInProgress: number | null = null;
   /** Member currently being removed (so round-end logic can count who is really left). */
   private leavingId: string | null = null;
+  /**
+   * Who plays the current round, fixed when it starts. During countdown/playing every other member is
+   * spectating: the engine doesn't know them, so they can't move, dash, collide or score.
+   */
+  private roundPlayers: ReadonlySet<string> = new Set();
 
   constructor(
     readonly code: string,
@@ -141,14 +145,29 @@ export class Room {
     return [...this.members.values()].filter((m) => m.connected).sort((a, b) => a.slot - b.slot);
   }
 
-  /** Returns the member plus the raw token (shown to the joiner once, stored only as a hash). */
+  /** Playing the round on screen right now (countdown or playing). Anyone else in the room is watching it. */
+  isInRound(id: string): boolean {
+    return (this.phase === 'countdown' || this.phase === 'playing') && this.roundPlayers.has(id);
+  }
+
+  /** In the room while a round runs without being part of it (joined late, or was away when it started). */
+  isSpectating(id: string): boolean {
+    return (this.phase === 'countdown' || this.phase === 'playing') && this.members.has(id) && !this.roundPlayers.has(id);
+  }
+
+  /**
+   * Returns the member plus the raw token (shown to the joiner once, stored only as a hash).
+   * Open in every phase: someone joining while a round runs watches it and plays from the next round
+   * (startRound() takes everyone connected). Nothing about the running session changes.
+   */
   addMember(name: string, socketId: string): { member: Member; token: string } | RoomError {
-    if (this.phase !== 'lobby') return 'Session in progress — wait for it to finish';
-    if (this.members.size >= MAX_PLAYERS) return 'Room is full';
+    if (this.members.size >= MAX_PLAYERS) return 'Room is full'; // spectators count too
     const lower = name.toLocaleLowerCase();
     for (const m of this.members.values()) {
       if (m.name.toLocaleLowerCase() === lower) return 'That name is already taken in this room';
     }
+    // Also names still on this session's board (players who left), so the board never shows two of one name.
+    if (this.session.started && this.session.hasName(name)) return 'That name is already taken in this room';
 
     const usedSlots = new Set([...this.members.values()].map((m) => m.slot));
     let slot = 0;
@@ -176,6 +195,11 @@ export class Room {
     if (!this.hostId || !this.members.has(this.hostId)) this.hostId = member.id;
     if (member.id === this.hostId) member.ready = true;
     this.emptySince = null;
+    if (this.phase !== 'lobby') {
+      this.notice({ type: 'joined', id: member.id, name });
+      // A session waiting for a second player carries on with the newcomer.
+      if (this.phase === 'paused' && this.eligibleForNextRound().length >= 2) this.resumeFromPause();
+    }
     this.touch();
     this.broadcastState();
     return { member, token };
@@ -321,17 +345,25 @@ export class Room {
     }
   }
 
-  /** Client says "I'm here" (tap/keypress). During a live round only real game input counts. */
+  /** Client says "I'm here" (tap/keypress). During a live round only real game input counts (spectators: a tap). */
   markActive(playerId: string): void {
     const m = this.members.get(playerId);
-    if (!m || this.phase === 'countdown' || this.phase === 'playing') return;
+    if (!m || this.isInRound(playerId)) return;
     this.activity(m);
   }
 
-  /** Called about once a second. AFK is informational: no kick, no forfeit, no score change. */
+  /**
+   * Called about once a second. AFK is informational: no kick, no forfeit, no score change.
+   * Watching a round isn't being away: a spectator's AFK clock is held until the round ends, so it
+   * starts fresh when they get to play.
+   */
   checkAfk(now: number): void {
     let changed = false;
     for (const m of this.members.values()) {
+      if (this.isSpectating(m.id)) {
+        m.lastInputAt = Math.max(m.lastInputAt, now);
+        continue;
+      }
       if (m.connected && !m.afk && now - m.lastInputAt >= this.t.afkAfterMs) {
         m.afk = true;
         changed = true;
@@ -412,6 +444,7 @@ export class Room {
     const round = this.session.nextRound;
     for (const p of players) this.session.addPlayer({ id: p.id, name: p.name, color: p.color, shape: p.shape, slot: p.slot });
     this.roundInProgress = round;
+    this.roundPlayers = new Set(players.map((p) => p.id));
     this.matchNumber++;
     this.phase = 'countdown';
     this.tickCount = 0;
@@ -439,10 +472,23 @@ export class Room {
   private finishRound(round: number, results: MatchResults): void {
     if (this.roundInProgress !== round) return; // stale or duplicate finish
     this.roundInProgress = null;
-    const remaining = this.members.size - (this.leavingId && this.members.has(this.leavingId) ? 1 : 0);
+    const stillHere = (id: string) => this.members.has(id) && id !== this.leavingId;
+    const remaining = [...this.members.keys()].filter(stillHere).length;
     if (remaining < 2) {
       // Everyone else left: this round isn't scored (nobody to beat) and the session is over.
       return this.finishSession();
+    }
+    if ([...this.roundPlayers].filter(stillHere).length < 2) {
+      // Everyone else in this round left, but the room still has players (spectators): nobody was
+      // beaten, so the round isn't scored; it is played again with everyone here.
+      const engine = this.engine;
+      if (engine) sendSnapshot(this.io, this.code, engine.snapshot(Date.now(), 'round_results'), { force: true });
+      this.notice({ type: 'round_void', round });
+      this.phase = 'round_results';
+      this.scheduleNextRound();
+      this.touch();
+      this.broadcastState();
+      return;
     }
     const summary = this.session.recordRound(round, results);
     if (!summary) return;
@@ -510,7 +556,7 @@ export class Room {
   input(playerId: string, x: number, y: number): void {
     if (this.phase !== 'playing' && this.phase !== 'countdown') return;
     const m = this.members.get(playerId);
-    if (!m) return;
+    if (!m || !this.isInRound(playerId)) return; // spectators can't steer (and it isn't activity)
     this.engine?.setInput(playerId, x, y);
     // A zero vector is what a hidden tab sends — it is not "meaningful" input.
     if (x !== 0 || y !== 0) this.activity(m);
@@ -519,7 +565,7 @@ export class Room {
   dash(playerId: string): void {
     if (this.phase !== 'playing') return;
     const m = this.members.get(playerId);
-    if (!m) return;
+    if (!m || !this.isInRound(playerId)) return; // spectators can't dash
     this.engine?.requestDash(playerId);
     this.activity(m);
   }
@@ -564,6 +610,7 @@ export class Room {
         afk: m.connected && m.afk,
         isHost: m.id === this.hostId,
         isOriginalHost: this.originalHostId === m.id && this.hostId !== m.id,
+        inRound: this.isInRound(m.id),
       }));
     return {
       code: this.code,

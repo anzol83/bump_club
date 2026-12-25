@@ -37,6 +37,11 @@ export interface PublicPlayer {
   isHost: boolean;
   /** Original host while someone else is acting host. */
   isOriginalHost: boolean;
+  /**
+   * Playing the current round (countdown / playing only). A member who isn't is spectating it: they
+   * watch, and play from the next round. Always false between rounds.
+   */
+  inRound: boolean;
 }
 
 /** One player's row in the session standings (server-calculated). */
@@ -186,6 +191,10 @@ export type RoomNotice =
   | { type: 'host'; id: string; name: string; acting: boolean }
   | { type: 'paused' }
   | { type: 'resumed' }
+  /** Someone joined after the session started. They watch any round in progress and play from the next one. */
+  | { type: 'joined'; id: string; name: string }
+  /** The round ended with nobody left from it to beat (players left): not scored, it is played again. */
+  | { type: 'round_void'; round: number }
   | { type: 'session_complete'; winnerId: string | null };
 
 export interface Ack<T = Record<string, never>> {

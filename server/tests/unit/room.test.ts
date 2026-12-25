@@ -361,6 +361,315 @@ test('original host never returns: when their seat expires the acting host keeps
   room.dispose();
 });
 
+// ------------------------------------------------------------ spectators (late join)
+
+/** Run ticks until the round is live. */
+function untilPlaying(room: Room) {
+  const engine = room.engine!;
+  for (let i = 0; i < 200 && !engine.isPlaying; i++) room.tick((clock += 16.7));
+  assert.ok(engine.isPlaying, 'round is live');
+}
+
+test('round roster: only the round\'s players are in it; someone back mid-round watches and can\'t steer or dash', () => {
+  const { room, players } = setup(3, { reconnectGraceMs: 5000 });
+  const [p0, p1, p2] = players;
+  room.handleDisconnect(p2.member.id, p2.sock); // away when the session starts
+  room.start(p0.member.id, true);
+  untilPlaying(room);
+  room.resume(p2.member.id, p2.token, 'back');
+  const st = room.publicState();
+  assert.deepEqual(st.players.map((p) => [p.name, p.inRound]), [['P0', true], ['P1', true], ['P2', false]]);
+  assert.equal(room.isSpectating(p2.member.id), true);
+  const engine = room.engine!;
+  const before = JSON.stringify([...engine.players.values()].map((q) => [q.id, q.x, q.y, q.vx, q.vy, q.dashes]));
+  const lastInput = room.members.get(p2.member.id)!.lastInputAt;
+  room.input(p2.member.id, 1, 0);
+  room.dash(p2.member.id);
+  assert.equal(engine.players.has(p2.member.id), false, 'never part of the simulation');
+  assert.equal(JSON.stringify([...engine.players.values()].map((q) => [q.id, q.x, q.y, q.vx, q.vy, q.dashes])), before, 'nothing in the round changed');
+  assert.equal(room.members.get(p2.member.id)!.lastInputAt, lastInput, "a spectator's input isn't activity");
+  room.input(p1.member.id, 1, 0); // a round player still steers
+  assert.ok(room.members.get(p1.member.id)!.lastInputAt >= lastInput);
+  room.dispose();
+});
+
+test('between rounds nobody is "in the round"; the next round includes everyone connected', async () => {
+  const { room, players } = setup(3, { reconnectGraceMs: 5000 });
+  room.handleDisconnect(players[2].member.id, players[2].sock);
+  room.start(players[0].member.id, true);
+  untilPlaying(room);
+  room.resume(players[2].member.id, players[2].token, 'back');
+  playRound(room);
+  assert.equal(room.phase, 'round_results');
+  assert.ok(room.publicState().players.every((p) => !p.inRound), 'no spectators between rounds');
+  await sleep(FAST.roundResultsMs + 40);
+  assert.equal(room.phase, 'countdown');
+  assert.equal(room.engine!.players.has(players[2].member.id), true, 'promoted at the round boundary');
+  assert.ok(room.publicState().players.every((p) => p.inRound));
+  assert.equal(room.session.has(players[2].member.id), true, 'on the scoreboard from their first round');
+  room.dispose();
+});
+
+const join = (room: Room, name: string, sock = `s-${name}`) => {
+  const r = room.addMember(name, sock);
+  if (typeof r === 'string') throw new Error(r);
+  return { ...r, sock };
+};
+const standingsJSON = (room: Room) => JSON.stringify(room.session.standings());
+
+test('late join during the countdown and during play: admitted as a spectator, nothing else changes', () => {
+  const { room, players, notices } = setup(2);
+  room.configure(players[0].member.id, 20);
+  room.start(players[0].member.id, true);
+  assert.equal(room.phase, 'countdown');
+  const board = standingsJSON(room);
+  const engine = room.engine!;
+  const early = join(room, 'Early');
+  assert.equal(room.phase, 'countdown', 'no restart');
+  assert.equal(room.engine, engine, 'same round');
+  assert.equal(engine.players.has(early.member.id), false);
+  assert.equal(room.publicState().players.find((p) => p.id === early.member.id)!.inRound, false);
+  untilPlaying(room);
+  const mid = join(room, 'Mid');
+  assert.equal(room.phase, 'playing');
+  assert.equal(engine.players.size, 2, 'the round keeps its players');
+  assert.equal(room.isSpectating(mid.member.id), true);
+  assert.equal(standingsJSON(room), board, 'scores untouched');
+  assert.equal(room.session.rounds, 20, 'session length untouched');
+  assert.ok(notices().some((n) => n.type === 'joined' && n.id === mid.member.id));
+  room.dispose();
+});
+
+test('late joiners play from the next round; their round points count from then on', async () => {
+  const { room, players } = setup(2);
+  room.start(players[0].member.id, true);
+  untilPlaying(room);
+  const a = join(room, 'Ann');
+  const b = join(room, 'Ben'); // several spectators
+  playRound(room);
+  const r1 = room.session.lastRound!;
+  assert.deepEqual(r1.lines.map((l) => l.id).sort(), [players[0].member.id, players[1].member.id].sort(), 'spectators not in round 1 results');
+  assert.equal(r1.lines.reduce((t, l) => t + l.placementPoints, 0), 5, '+3 / +2 between the two players only');
+  assert.equal(room.session.has(a.member.id), false, 'not on the board before playing');
+  await sleep(FAST.roundResultsMs + 40);
+  assert.equal(room.phase, 'countdown');
+  assert.deepEqual([...room.engine!.players.keys()].sort(), [players[0].member.id, players[1].member.id, a.member.id, b.member.id].sort(), 'both promoted together');
+  assert.equal(room.engine!.profile.mode, 'ffa', 'four players: free-for-all');
+  playRound(room);
+  const ann = room.session.standings().find((r) => r.id === a.member.id)!;
+  assert.equal(ann.roundsPlayed, 1);
+  room.dispose();
+});
+
+test('late join during round results: plays the next round', async () => {
+  const { room, players } = setup(2);
+  room.start(players[0].member.id, true);
+  playRound(room);
+  assert.equal(room.phase, 'round_results');
+  const late = join(room, 'Late');
+  assert.equal(room.publicState().players.find((p) => p.id === late.member.id)!.inRound, false);
+  await sleep(FAST.roundResultsMs + 40);
+  assert.equal(room.engine!.players.has(late.member.id), true);
+  room.dispose();
+});
+
+test('late join into a paused session resumes it with the newcomer', async () => {
+  const { room, players, notices } = setup(2);
+  room.start(players[0].member.id, true);
+  playRound(room);
+  room.handleDisconnect(players[1].member.id, players[1].sock);
+  await sleep(FAST.roundResultsMs + 40);
+  assert.equal(room.phase, 'paused');
+  const late = join(room, 'Late');
+  assert.ok(notices().some((n) => n.type === 'resumed'));
+  assert.equal(room.phase, 'round_results');
+  await sleep(FAST.roundResultsMs + 40);
+  assert.equal(room.phase, 'countdown');
+  assert.deepEqual([...room.engine!.players.keys()].sort(), [players[0].member.id, late.member.id].sort());
+  assert.equal(room.session.completedRounds, 1, 'the session carried on, no reset');
+  room.dispose();
+});
+
+test('late join during the final round: watches it, is not added to that session, plays after a rematch', async () => {
+  const { room, players } = setup(2);
+  room.start(players[0].member.id, true);
+  for (let r = 1; r < 10; r++) {
+    playRound(room);
+    await sleep(FAST.roundResultsMs + 40);
+  }
+  assert.equal(room.session.nextRound, 10);
+  untilPlaying(room);
+  const late = join(room, 'Late');
+  assert.equal(room.isSpectating(late.member.id), true);
+  playRound(room);
+  assert.equal(room.phase, 'results');
+  assert.equal(room.session.completedRounds, 10, 'no 11th round');
+  assert.equal(room.session.has(late.member.id), false, 'not on the final board');
+  const joinedAfter = join(room, 'AtResults'); // joining on the final leaderboard
+  assert.equal(room.rematch(players[0].member.id), null);
+  assert.equal(room.start(players[0].member.id, true), null);
+  assert.deepEqual([...room.engine!.players.keys()].sort(), [players[0].member.id, players[1].member.id, late.member.id, joinedAfter.member.id].sort());
+  assert.ok(room.session.standings().every((r) => r.points === 0), 'new session from zero');
+  room.dispose();
+});
+
+test('room capacity counts spectators', () => {
+  const { room, players } = setup(2);
+  room.start(players[0].member.id, true);
+  untilPlaying(room);
+  for (let i = 0; i < 6; i++) join(room, `S${i}`);
+  assert.equal(room.members.size, 8);
+  assert.equal(room.addMember('Ninth', 's9'), 'Room is full');
+  room.dispose();
+});
+
+test("a name still on this session's board can't be reused; free again in the next session", async () => {
+  const { room, players } = setup(3);
+  room.start(players[0].member.id, true);
+  playRound(room);
+  room.removeMember(players[2].member.id); // P2 leaves; their row stays, marked left
+  assert.equal(room.addMember('p2', 'sX'), 'That name is already taken in this room');
+  assert.equal(typeof room.addMember('P2b', 'sY'), 'object');
+  room.dispose();
+  const fresh = setup(2);
+  assert.equal(typeof fresh.room.addMember('Left', 'sZ'), 'object', 'lobby: only current members count');
+  fresh.room.dispose();
+});
+
+test('edge fix: only opponent leaves mid-round while someone watches → round not scored, session goes on', async () => {
+  const { room, players, notices, sent } = setup(2);
+  room.start(players[0].member.id, true);
+  untilPlaying(room);
+  const watcher = join(room, 'Watcher');
+  const resultsBefore = sent.filter((x) => x.ev === 'game:results').length;
+  room.removeMember(players[1].member.id);
+  assert.equal(room.phase, 'round_results', 'session continues');
+  assert.equal(room.session.completedRounds, 0, 'round 1 not scored');
+  assert.equal(sent.filter((x) => x.ev === 'game:results').length, resultsBefore, 'no results for a void round');
+  assert.ok(notices().some((n) => n.type === 'round_void' && n.round === 1));
+  assert.ok(room.session.standings().every((r) => r.points === 0), 'nobody got points for beating no one');
+  await sleep(FAST.roundResultsMs + 40);
+  assert.equal(room.phase, 'countdown');
+  assert.deepEqual([...room.engine!.players.keys()].sort(), [players[0].member.id, watcher.member.id].sort());
+  playRound(room);
+  assert.equal(room.session.lastRound!.round, 1, 'round 1 is played again and scored now');
+  room.dispose();
+});
+
+test('unchanged without spectators: the other player leaving mid-round still ends the session', () => {
+  const { room, players } = setup(2);
+  room.start(players[0].member.id, true);
+  untilPlaying(room);
+  room.removeMember(players[1].member.id);
+  assert.equal(room.phase, 'results');
+  room.dispose();
+});
+
+test('edge fix: spectators are not flagged AFK while watching; their AFK clock starts fresh when they play', async () => {
+  const { room, players, notices } = setup(2, { afkAfterMs: 300 });
+  room.start(players[0].member.id, true);
+  untilPlaying(room);
+  const w = join(room, 'Watcher');
+  const until = Date.now() + 300 + 200; // watch for longer than the AFK threshold, checked like the server does
+  while (Date.now() < until) {
+    room.checkAfk(Date.now());
+    await sleep(25);
+  }
+  assert.equal(room.members.get(w.member.id)!.afk, false, 'watching is not AFK');
+  assert.ok(!notices().some((n) => n.type === 'afk' && n.id === w.member.id));
+  playRound(room);
+  room.checkAfk(Date.now()); // the check right after the round
+  assert.equal(room.members.get(w.member.id)!.afk, false, 'not AFK the moment the round ends');
+  room.checkAfk(Date.now() + 300 + 50); // idle for the full threshold after that → AFK as usual
+  assert.equal(room.members.get(w.member.id)!.afk, true, 'normal AFK detection afterwards');
+  room.dispose();
+});
+
+test('edge fix: during a round a spectator\'s tap clears AFK (round players still need real input)', () => {
+  const { room, players } = setup(3, { reconnectGraceMs: 5000 });
+  room.start(players[0].member.id, true);
+  untilPlaying(room);
+  const m1 = room.members.get(players[1].member.id)!;
+  m1.afk = true;
+  room.markActive(players[1].member.id);
+  assert.equal(m1.afk, true, 'a round player is not cleared by a tap (unchanged)');
+  const w = join(room, 'Watcher');
+  const m = room.members.get(w.member.id)!;
+  m.afk = true; // e.g. flagged before the round
+  room.markActive(w.member.id);
+  assert.equal(m.afk, false);
+  room.dispose();
+});
+
+test('spectator disconnects and reconnects mid-round: still watching, same seat, no duplicate', () => {
+  const { room, players } = setup(2, { reconnectGraceMs: 5000 });
+  room.start(players[0].member.id, true);
+  untilPlaying(room);
+  const w = join(room, 'Watcher');
+  room.handleDisconnect(w.member.id, w.sock);
+  assert.ok(room.members.get(w.member.id)!.seatExpiresAt! > Date.now(), 'seat held');
+  assert.equal(typeof room.resume(w.member.id, w.token, 'newTab'), 'object');
+  assert.equal(room.isSpectating(w.member.id), true, 'reconnecting never puts them in the round');
+  assert.equal(room.engine!.players.has(w.member.id), false);
+  assert.equal(room.members.size, 3);
+  room.resume(w.member.id, w.token, 'newerTab'); // newest connection wins
+  assert.equal(room.members.get(w.member.id)!.socketId, 'newerTab');
+  assert.equal(room.isSpectating(w.member.id), true);
+  room.dispose();
+});
+
+test('round player disconnects and reconnects mid-round with a spectator present: back in control', () => {
+  const { room, players } = setup(2, { reconnectGraceMs: 5000 });
+  room.start(players[0].member.id, true);
+  untilPlaying(room);
+  join(room, 'Watcher');
+  room.handleDisconnect(players[1].member.id, players[1].sock);
+  assert.equal(room.engine!.players.get(players[1].member.id)!.connected, false);
+  room.resume(players[1].member.id, players[1].token, 'back');
+  assert.equal(room.engine!.players.get(players[1].member.id)!.connected, true);
+  assert.equal(room.isInRound(players[1].member.id), true);
+  room.dispose();
+});
+
+test('a spectator leaving mid-round changes nothing in the round', () => {
+  const { room, players } = setup(2);
+  room.start(players[0].member.id, true);
+  untilPlaying(room);
+  const w = join(room, 'Watcher');
+  room.removeMember(w.member.id);
+  assert.equal(room.phase, 'playing');
+  assert.equal(room.engine!.players.size, 2);
+  assert.equal(room.session.has(w.member.id), false);
+  room.dispose();
+});
+
+test('host away with only a spectator online: spectator can act as host; the host takes control back', async () => {
+  const { room, players } = setup(2, { reconnectGraceMs: 5000, hostHandoffMs: 150 });
+  room.start(players[0].member.id, true);
+  untilPlaying(room);
+  const w = join(room, 'Watcher');
+  room.handleDisconnect(players[1].member.id, players[1].sock);
+  room.handleDisconnect(players[0].member.id, players[0].sock);
+  await sleep(150 + 60);
+  assert.equal(room.hostId, w.member.id, 'acting host');
+  room.resume(players[0].member.id, players[0].token, 'hostBack');
+  assert.equal(room.hostId, players[0].member.id);
+  room.dispose();
+});
+
+test('restart while someone spectates: restored paused, everyone eligible again', () => {
+  const { room, players, io } = setup(2);
+  room.start(players[0].member.id, true);
+  untilPlaying(room);
+  join(room, 'Watcher');
+  const restored = Room.restore(JSON.parse(JSON.stringify(room.toJSON())), io, FAST);
+  assert.equal(restored.phase, 'paused');
+  assert.equal(restored.members.size, 3);
+  assert.ok(restored.publicState().players.every((p) => !p.inRound));
+  room.dispose();
+  restored.dispose();
+});
+
 test('snapshot → restore after a restart: seats, scores and round progress survive; tokens are hashed', async () => {
   const { room, players, io } = setup(3);
   room.configure(players[0].member.id, 20);

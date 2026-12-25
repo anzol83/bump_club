@@ -289,6 +289,56 @@ async function main() {
       cat.s.emit('game:input', { x: 0, y: 0 });
     }
 
+    // ------------------------------------------------------------ late join + spectating
+    console.log('\nLate join + spectating');
+    const lh = await makeClient(url, 'Lia');
+    const lb = await makeClient(url, 'Max');
+    const lcode = await create(lh);
+    await join(lb, lcode);
+    const lst = await call(lh, 'lobby:start', { force: true });
+    check('late-join room: session started', lst.ok);
+    await waitFor(() => lh.state?.phase === 'playing', 5000);
+    const roundBefore = lh.state!.matchNumber;
+    const standingsAtJoin = JSON.stringify(lh.state!.session.standings);
+    const ls = await makeClient(url, 'Spec');
+    const lj = await join(ls, lcode);
+    check('joining while a round is live is allowed', lj.ok, lj.ok ? '' : lj.error);
+    check('the joiner is spectating (not in the round)', ls.state?.players.find((p) => p.id === ls.id)?.inRound === false);
+    check('the round players are in the round', lh.state!.players.filter((p) => p.inRound).map((p) => p.id).sort().join() === [lh.id, lb.id].sort().join());
+    check('joining did not restart or interrupt the round', lh.state!.phase === 'playing' && lh.state!.matchNumber === roundBefore);
+    check('joining did not touch the scores', JSON.stringify(lh.state!.session.standings) === standingsAtJoin);
+    check('others are told someone joined', await waitFor(() => lh.notices.some((n) => n.type === 'joined' && n.id === ls.id), 1500));
+    check('the spectator receives live snapshots', await waitFor(() => ls.snap !== null && ls.snap.ph === 'playing', 1500));
+    // The spectator tries to play: steering and dashing must change nothing.
+    let leaked = false;
+    const tryUntil = Date.now() + 800;
+    while (Date.now() < tryUntil) {
+      ls.s.emit('game:input', { x: 1, y: 0 });
+      ls.s.emit('game:dash');
+      if (ls.snap?.p.some((p) => p.i === ls.id) || lh.snap?.p.some((p) => p.i === ls.id)) leaked = true;
+      await sleep(40);
+    }
+    check('a spectator never appears in the arena, however they send input', !leaked && lh.snap!.p.length === 2);
+    check('no dash event from the spectator', !lh.events.some((e) => e.type === 'dash' && e.id === ls.id));
+    // Spectator drops and comes back mid-round in a new tab: still watching, same seat.
+    ls.s.disconnect();
+    await waitFor(() => lh.state?.players.find((p) => p.id === ls.id)?.connected === false, 1500);
+    const ls2 = await makeClient(url, 'Spec');
+    const lr = await resume(ls2, lcode, ls.id, ls.token);
+    check('spectator resumes their seat mid-round', lr.ok);
+    check('…still spectating, no duplicate seat', ls2.state?.players.find((p) => p.id === ls.id)?.inRound === false && lh.state!.players.length === 3);
+    await playRound([lh, lb], lh, 1);
+    check('round 1 scored between the two round players only', lh.state!.session.lastRound!.lines.length === 2 && !lh.state!.session.lastRound!.lines.some((l) => l.id === ls.id));
+    check('placement points 3 + 2 in round 1', lh.state!.session.lastRound!.lines.reduce((t, l) => t + l.placementPoints, 0) === 5);
+    check('the spectator plays from round 2', await waitFor(() => lh.state?.session.round === 2 && !!lh.state.players.find((p) => p.id === ls.id)?.inRound, 6000));
+    check('…and is in round 2\'s arena', await waitFor(() => !!lh.snap?.p.some((p) => p.i === ls.id), 3000));
+    ls2.id = ls.id;
+    await playRound([lh, lb, ls2], lh, 2);
+    const spec = lh.state!.session.standings.find((r) => r.id === ls.id);
+    check('the late joiner is on the board after their first round', !!spec && spec.roundsPlayed === 1);
+    check('a joiner with a name already on the board is refused', !(await join(await makeClient(url, 'max'), lcode)).ok);
+    for (const c of [lh, lb, ls2]) c.s.disconnect();
+
     // ------------------------------------------------------------ persistence across a restart
     console.log('\nRestart persistence (file store)');
     for (const c of [...clients, forged]) c.s.disconnect();
