@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { GameEngine } from '../game/GameEngine';
 import { BROADCAST_EVERY, MAX_PLAYERS, PLAYER_COLORS, PLAYER_SHAPES } from '../game/constants';
 import { Session, type SessionJSON } from '../session/Session';
+import { sendSnapshot } from '../sockets/snapshotDelivery';
 import type { IO } from '../types/io';
 import type { MatchResults, PlayerShape, PublicPlayer, RoomNotice, RoomPhase, RoomState } from '../types/protocol';
 
@@ -108,6 +109,8 @@ export class Room {
   onChange: () => void = () => {};
 
   private tickCount = 0;
+  /** Timestamp of the last regular snapshot (one per loop call, see tick()). */
+  private lastSnapshotAt = -1;
   private transitionTimer: NodeJS.Timeout | null = null;
   private hostTimer: NodeJS.Timeout | null = null;
   /** Round number currently being played, or null. Guards against double-scoring. */
@@ -423,7 +426,7 @@ export class Room {
     );
     this.touch();
     this.broadcastState();
-    this.io.to(this.code).emit('game:snapshot', this.engine.snapshot(Date.now(), 'countdown'));
+    sendSnapshot(this.io, this.code, this.engine.snapshot(Date.now(), 'countdown'), { force: true });
   }
 
   private finishRound(round: number, results: MatchResults): void {
@@ -439,7 +442,7 @@ export class Room {
     this.results = results;
     const engine = this.engine;
     // Final snapshot so every client sees the same end positions.
-    if (engine) this.io.to(this.code).emit('game:snapshot', engine.snapshot(Date.now(), this.session.isComplete ? 'results' : 'round_results'));
+    if (engine) sendSnapshot(this.io, this.code, engine.snapshot(Date.now(), this.session.isComplete ? 'results' : 'round_results'), { force: true });
     this.io.to(this.code).emit('game:results', results);
 
     if (this.session.isComplete) return this.finishSession();
@@ -521,9 +524,12 @@ export class Room {
     engine.step(nowMs);
     if (engine.isFinished || this.engine !== engine) return;
     this.tickCount++;
-    if (this.tickCount % BROADCAST_EVERY === 0) {
-      // Volatile: if a client's buffer is backed up, skip this snapshot rather than queueing stale state.
-      this.io.to(this.code).volatile.emit('game:snapshot', engine.snapshot(nowMs, this.phase));
+    // One snapshot per loop call: catch-up steps after a server stall share the same timestamp, and
+    // repeating it would only add traffic (the client can't interpolate between equal timestamps).
+    if (this.tickCount % BROADCAST_EVERY === 0 && nowMs !== this.lastSnapshotAt) {
+      this.lastSnapshotAt = nowMs;
+      // Never lost to a preceding game event; at most one waiting per slow connection (see sendSnapshot).
+      sendSnapshot(this.io, this.code, engine.snapshot(nowMs, this.phase));
     }
   }
 
