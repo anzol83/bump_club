@@ -266,6 +266,101 @@ test('AFK after the threshold with no meaningful input; real input clears it; no
   room.dispose();
 });
 
+test('returning after a long time away is not AFK; normal AFK detection carries on afterwards', async () => {
+  const { room, players, notices } = setup(2, { reconnectGraceMs: 5000 });
+  const p1 = players[1];
+  const before = Date.now();
+  room.handleDisconnect(p1.member.id, p1.sock);
+  await sleep(FAST.afkAfterMs + 60); // away (phone backgrounded) for longer than the AFK threshold
+  const seen = notices().length;
+  const m = room.resume(p1.member.id, p1.token, 'backAgain');
+  assert.equal(typeof m, 'object');
+  assert.ok(room.members.get(p1.member.id)!.lastInputAt >= before + FAST.afkAfterMs, 'AFK clock restarted on resume');
+  room.checkAfk(Date.now()); // the once-a-second check runs right after they return
+  assert.equal(room.publicState().players.find((p) => p.id === p1.member.id)!.afk, false);
+  assert.ok(!notices().slice(seen).some((n) => n.type === 'afk' && n.id === p1.member.id), 'no AFK notice just for coming back');
+  assert.ok(notices().slice(seen).some((n) => n.type === 'reconnected' && n.id === p1.member.id));
+  // Detection still works: idle for the full threshold after returning → AFK as usual.
+  room.checkAfk(Date.now() + FAST.afkAfterMs - 50);
+  assert.equal(room.publicState().players.find((p) => p.id === p1.member.id)!.afk, false, 'not before the threshold');
+  room.checkAfk(Date.now() + FAST.afkAfterMs + 10);
+  assert.equal(room.publicState().players.find((p) => p.id === p1.member.id)!.afk, true, 'AFK after the threshold');
+  assert.ok(notices().slice(seen).some((n) => n.type === 'afk' && n.id === p1.member.id));
+  room.markActive(p1.member.id); // lobby tap clears it, as before
+  assert.equal(room.publicState().players.find((p) => p.id === p1.member.id)!.afk, false);
+  room.dispose();
+});
+
+test('reconnecting mid-round restarts the AFK clock; only real input counts after that', async () => {
+  const { room, players, notices } = setup(2, { reconnectGraceMs: 5000 });
+  room.start(players[0].member.id, true);
+  const engine = room.engine!;
+  for (let i = 0; i < 100 && !engine.isPlaying; i++) room.tick((clock += 16.7));
+  const p1 = players[1];
+  room.handleDisconnect(p1.member.id, p1.sock);
+  await sleep(FAST.afkAfterMs + 60);
+  const seen = notices().length;
+  room.resume(p1.member.id, p1.token, 'back');
+  room.input(p1.member.id, 0, 0); // a hidden or idle tab sends zero vectors: not meaningful input
+  room.checkAfk(Date.now());
+  assert.equal(room.publicState().players.find((p) => p.id === p1.member.id)!.afk, false);
+  room.checkAfk(Date.now() + FAST.afkAfterMs + 10);
+  assert.equal(room.publicState().players.find((p) => p.id === p1.member.id)!.afk, true);
+  room.input(p1.member.id, 0.5, 0);
+  assert.equal(room.publicState().players.find((p) => p.id === p1.member.id)!.afk, false);
+  assert.equal(notices().slice(seen).filter((n) => n.type === 'afk' && n.id === p1.member.id).length, 1);
+  room.dispose();
+});
+
+test('resuming an AFK seat from a newer tab (still connected) clears AFK with a "back" notice', () => {
+  const { room, players, notices } = setup(2);
+  const p1 = players[1];
+  room.checkAfk(Date.now() + FAST.afkAfterMs + 10);
+  assert.equal(room.members.get(p1.member.id)!.afk, true);
+  const seen = notices().length;
+  room.resume(p1.member.id, p1.token, 'newerTab');
+  assert.equal(room.members.get(p1.member.id)!.afk, false);
+  const after = notices().slice(seen);
+  assert.ok(after.some((n) => n.type === 'back' && n.id === p1.member.id));
+  assert.ok(!after.some((n) => n.type === 'reconnected'), 'it never disconnected');
+  room.dispose();
+});
+
+test('host handoff waits the full hostHandoffMs; acting host gives control back on return', async () => {
+  const handoff = 300;
+  const { room, players, notices } = setup(3, { reconnectGraceMs: 5000, hostHandoffMs: handoff });
+  const [host, second] = players;
+  room.handleDisconnect(host.member.id, host.sock);
+  await sleep(handoff - 120);
+  assert.equal(room.hostId, host.member.id, 'still host before the handoff time');
+  assert.equal(room.configure(second.member.id, 20), 'Only the host can do that');
+  await sleep(160);
+  assert.equal(room.hostId, second.member.id, 'acting host once the handoff time has passed');
+  assert.ok(notices().some((n) => n.type === 'host' && n.id === second.member.id && n.acting === true));
+  assert.equal(room.configure(second.member.id, 20), null, 'acting host can run the lobby');
+  room.resume(host.member.id, host.token, 'hostBack');
+  assert.equal(room.hostId, host.member.id, 'original host takes control back');
+  assert.equal(room.publicState().players.find((p) => p.id === host.member.id)!.isOriginalHost, false);
+  assert.equal(room.configure(second.member.id, 30), 'Only the host can do that');
+  assert.equal(room.configure(host.member.id, 30), null);
+  assert.equal(room.start(second.member.id, true), 'Only the host can do that');
+  room.dispose();
+});
+
+test('original host never returns: when their seat expires the acting host keeps control for good', async () => {
+  const { room, players, notices } = setup(3, { reconnectGraceMs: 400, hostHandoffMs: 150 });
+  const [host, second] = players;
+  room.handleDisconnect(host.member.id, host.sock);
+  await sleep(150 + 60);
+  assert.equal(room.hostId, second.member.id);
+  await sleep(400);
+  assert.equal(room.members.has(host.member.id), false, 'seat expired');
+  assert.equal(room.hostId, second.member.id);
+  assert.ok(notices().some((n) => n.type === 'host' && n.id === second.member.id && n.acting === false), 'now the permanent host');
+  assert.equal(room.resume(host.member.id, host.token, 'tooLate'), 'Invalid session');
+  room.dispose();
+});
+
 test('snapshot → restore after a restart: seats, scores and round progress survive; tokens are hashed', async () => {
   const { room, players, io } = setup(3);
   room.configure(players[0].member.id, 20);

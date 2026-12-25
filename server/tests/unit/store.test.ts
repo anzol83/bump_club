@@ -92,11 +92,11 @@ test('config validation: upstash without credentials falls back to memory (and s
   }
 });
 
-test('the config module reads the timing defaults (5 s results, 5 min reconnect, 20 s host, 2 min AFK)', async () => {
+test('the config module reads the timing defaults (5 s results, 5 min reconnect, 60 s host, 2 min AFK)', async () => {
   const { config } = await import('../../src/config');
   assert.equal(config.roundResultsMs, 5000);
   assert.equal(config.reconnectGraceMs, 300_000);
-  assert.equal(config.hostHandoffMs, 20_000);
+  assert.equal(config.hostHandoffMs, 60_000);
   assert.equal(config.afkAfterMs, 120_000);
   assert.equal(config.countdownMs, 3000, 'pre-round countdown unchanged');
 });

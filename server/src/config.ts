@@ -31,7 +31,7 @@ export const config = {
   /** How long a disconnected player's seat (and score) is held. */
   reconnectGraceMs: clamp(int(process.env.RECONNECT_GRACE_MS, 300_000), 2_000, 3_600_000),
   /** How long the host has to come back before someone else becomes acting host. */
-  hostHandoffMs: clamp(int(process.env.HOST_HANDOFF_MS, 20_000), 1_000, 600_000),
+  hostHandoffMs: clamp(int(process.env.HOST_HANDOFF_MS, 60_000), 1_000, 600_000),
   /** No meaningful input for this long → shown as AFK (informational only). */
   afkAfterMs: clamp(int(process.env.AFK_AFTER_MS, 120_000), 2_000, 3_600_000),
 

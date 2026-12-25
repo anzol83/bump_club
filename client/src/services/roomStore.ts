@@ -3,6 +3,7 @@ import { getSocket, type GameSocket } from './socket';
 import { installLinkCheck, NO_RESPONSE, sendRequest } from './connectionGuards';
 import { gameFeed } from '../game/SnapshotBuffer';
 import { clearToasts, pushToast } from './toasts';
+import { createSeatStore, kickEndsSeat } from './seatStore';
 import type { JoinSuccess, MatchResults, RoomNotice, RoomState } from '../types/protocol';
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting';
@@ -23,7 +24,26 @@ interface Session {
   token: string;
 }
 
+/** This tab's own seat: resumed silently after a refresh or network drop (same tab only). */
 const SESSION_KEY = 'bump-club:session';
+/**
+ * Seats this browser holds, shared by its tabs (localStorage). Another tab can offer to rejoin one,
+ * but only on an explicit tap: see seatStore.ts for the ownership rules.
+ */
+const seats = createSeatStore(() => {
+  try {
+    return typeof localStorage === 'undefined' ? null : localStorage;
+  } catch {
+    return null; // storage access blocked
+  }
+});
+/** Errors that don't say anything about the seat itself: keep it and try again later. */
+const TRANSIENT_RESUME_ERRORS = new Set([NO_RESPONSE, 'Slow down a little']);
+/**
+ * While connected and in a room, refresh the saved seat this often. Best-effort only: a background
+ * tab's timers may not run at all, and a missed refresh never hides a seat (see seatStore.ts).
+ */
+const SEAT_TOUCH_MS = 30_000;
 
 let state: StoreState = {
   connection: 'connecting',
@@ -58,6 +78,29 @@ function writeSession(s: Session | null): void {
   }
 }
 
+/** Save this browser's seat in `room` so another tab can offer to rejoin it. */
+function rememberSeat(room: RoomState, playerId: string, token: string): void {
+  const name = room.players.find((p) => p.id === playerId)?.name;
+  if (name) seats.save({ code: room.code, playerId, token, name, graceMs: room.reconnectGraceMs });
+}
+
+/**
+ * Taking a seat in another room gives up the one in the current room (the server does that for the
+ * same connection), so forget that room's saved seat too.
+ */
+function forgetCurrentSeatIfLeaving(nextCode: string): void {
+  if (state.room && state.playerId && state.room.code !== nextCode) seats.remove(state.room.code, state.playerId);
+}
+
+let lastTouch = 0;
+function touchSeat(force = false): void {
+  if (!state.room || !state.playerId || state.connection !== 'connected') return;
+  const now = Date.now();
+  if (!force && now - lastTouch < SEAT_TOUCH_MS / 2) return;
+  lastTouch = now;
+  seats.touch(state.room.code, state.playerId, state.room.reconnectGraceMs);
+}
+
 let initialised = false;
 
 
@@ -80,6 +123,8 @@ export function initRoomStore(): void {
   socket.io.on('reconnect_attempt', () => set({ connection: 'reconnecting' }));
 
   installLinkCheck(socket);
+  // Keeps a long-held saved seat inside its retention limit (best-effort; see SEAT_TOUCH_MS).
+  setInterval(() => touchSeat(), SEAT_TOUCH_MS);
 
   // AFK is cleared by real game input during a round. Outside a round, any tap/key says "I'm here".
   let lastActive = 0;
@@ -107,9 +152,13 @@ export function initRoomStore(): void {
     if (room.phase === 'lobby') patch.results = null;
     if (state.room && room.matchNumber !== state.room.matchNumber) gameFeed.reset();
     set(patch);
+    touchSeat();
   });
   socket.on('game:results', (results) => set({ results }));
   socket.on('room:kicked', (reason) => {
+    // This tab no longer holds the seat. If a newer tab took it over, that tab owns the saved seat
+    // now (same player id), so leave it alone; otherwise the seat is gone.
+    if (kickEndsSeat(reason) && state.room && state.playerId) seats.remove(state.room.code, state.playerId);
     writeSession(null);
     gameFeed.reset();
     set({ room: null, playerId: null, results: null, kicked: reason });
@@ -150,7 +199,9 @@ export function noticeText(n: RoomNotice): string | null {
 type Result = { ok: true; code: string } | { ok: false; error: string };
 
 function onJoined(res: JoinSuccess): Result {
+  forgetCurrentSeatIfLeaving(res.room.code);
   writeSession({ code: res.room.code, playerId: res.playerId, token: res.token });
+  rememberSeat(res.room, res.playerId, res.token);
   gameFeed.reset();
   set({ room: res.room, playerId: res.playerId, results: null, kicked: null, serverOffset: res.room.serverNow - Date.now() });
   return { ok: true, code: res.room.code };
@@ -170,22 +221,54 @@ export async function joinRoom(code: string, name: string): Promise<Result> {
   return res.ok ? onJoined(res) : { ok: false, error: res.error };
 }
 
-/** Try to reclaim a seat in `code` using the session saved in this tab. */
-export async function resumeRoom(code: string): Promise<boolean> {
-  const session = readSession();
-  if (!session || session.code !== code) return false;
+export type ResumeOutcome = 'ok' | 'gone' | 'unavailable';
+
+/**
+ * Ask the server for the seat `session` names. The server checks the token; nothing here can grant
+ * a seat. 'gone' = the server rejected it (expired, invalid, room closed): it is forgotten here too.
+ */
+async function resumeWith(session: Session): Promise<ResumeOutcome> {
   const res = await request<AckResult<JoinSuccess & { results: MatchResults | null }>>((socket, ack) =>
     socket.emit('room:resume', { code: session.code, playerId: session.playerId, token: session.token }, ack),
   );
   if (!res.ok) {
-    if (res.error !== NO_RESPONSE) {
-      writeSession(null);
-      if (state.room?.code === code) set({ room: null, playerId: null, results: null, kicked: 'Your seat in this room expired' });
-    }
-    return false;
+    if (TRANSIENT_RESUME_ERRORS.has(res.error)) return 'unavailable';
+    const tab = readSession();
+    if (tab && tab.code === session.code && tab.playerId === session.playerId) writeSession(null);
+    seats.remove(session.code, session.playerId);
+    if (state.room?.code === session.code) set({ room: null, playerId: null, results: null, kicked: 'Your seat in this room expired' });
+    return 'gone';
   }
+  forgetCurrentSeatIfLeaving(session.code);
+  writeSession(session); // this tab owns the seat now (newest connection wins on the server)
+  rememberSeat(res.room, res.playerId, session.token);
   set({ room: res.room, playerId: res.playerId, results: res.results, kicked: null, serverOffset: res.room.serverNow - Date.now() });
-  return true;
+  touchSeat(true);
+  return 'ok';
+}
+
+/** Try to reclaim a seat in `code` using the session saved in this tab. */
+export async function resumeRoom(code: string): Promise<boolean> {
+  const session = readSession();
+  if (!session || session.code !== code) return false;
+  return (await resumeWith(session)) === 'ok';
+}
+
+/**
+ * The seat this browser holds in `code` but this tab doesn't (e.g. the invite link reopened in a new
+ * tab), if it's still within its reconnect window. Only ever offered, never resumed automatically.
+ */
+export function savedSeatFor(code: string): { name: string } | null {
+  if (hasSessionFor(code)) return null;
+  const seat = seats.get(code);
+  return seat ? { name: seat.name } : null;
+}
+
+/** The player chose "Rejoin as …": reclaim this browser's saved seat in `code`. */
+export async function rejoinSavedSeat(code: string): Promise<ResumeOutcome> {
+  const seat = seats.get(code);
+  if (!seat) return 'gone';
+  return resumeWith({ code: seat.code, playerId: seat.playerId, token: seat.token });
 }
 
 export function hasSessionFor(code: string): boolean {
@@ -193,6 +276,7 @@ export function hasSessionFor(code: string): boolean {
 }
 
 export function leaveRoom(): void {
+  if (state.room && state.playerId) seats.remove(state.room.code, state.playerId);
   getSocket().emit('room:leave');
   writeSession(null);
   gameFeed.reset();
