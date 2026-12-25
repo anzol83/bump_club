@@ -50,7 +50,7 @@ Three separate states, never mixed up:
 | **AFK** | No meaningful input (non-zero movement, dash, a lobby action, or a tap outside a round) for **2 minutes** (`AFK_AFTER_MS`) → an AFK label next to your name. It's information only: no kick, no forfeit, no score change, no fake movement, no invulnerability. Real input clears it immediately; during a round only actual game input counts. |
 | **Disconnected** | Socket gone. Seat, identity and points are held for **5 minutes** (`RECONNECT_GRACE_MS`) in the lobby, mid-round, between rounds and on the final screen. A refresh or network recovery resumes the seat with the tab's token; a duplicate tab takes over the seat (newest connection wins) without creating a second player. Mid-round, the disconnected character stays in the arena with no input. When the window ends, the seat is freed (points stay on the board, marked *left*). |
 
-**Host recovery:** if the host disconnects they keep host for **20 s** (`HOST_HANDOFF_MS`); after that the earliest-joined connected player becomes *acting host*. When the original host returns they take control back. One recovery timer at a time, so there are never competing hosts. Hosts (acting or not) can only change the lobby settings, start a session and start a new one — nobody can edit scores or skip rounds.
+**Host recovery:** if the host disconnects they keep host for **60 s** (`HOST_HANDOFF_MS`); after that the earliest-joined connected player becomes *acting host*. When the original host returns they take control back. One recovery timer at a time, so there are never competing hosts. Hosts (acting or not) can only change the lobby settings, start a session and start a new one — nobody can edit scores or skip rounds.
 
 **Seat tokens** are 192-bit random values, stored only as SHA-256 hashes and compared in constant time.
 
@@ -220,7 +220,7 @@ git push -u origin main
 | server | `SESSION_STORE` | leave unset (`file`) | `upstash` (Render free plan wipes the disk) |
 | server | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | — | from your Upstash database (secret — dashboard only, never commit) |
 | server | `SESSION_STORE_FILE` | leave unset (`./data/sessions.json`) | — |
-| server | `ROUND_RESULTS_MS`, `RECONNECT_GRACE_MS`, `HOST_HANDOFF_MS`, `AFK_AFTER_MS`, `COUNTDOWN_MS` | leave unset (5 s, 5 min, 20 s, 2 min, 3 s) | leave unset |
+| server | `ROUND_RESULTS_MS`, `RECONNECT_GRACE_MS`, `HOST_HANDOFF_MS`, `AFK_AFTER_MS`, `COUNTDOWN_MS` | leave unset (5 s, 5 min, 60 s, 2 min, 3 s) | leave unset |
 | client | `VITE_SERVER_URL` | `http://localhost:3001` | `https://<your-server-domain>` |
 
 The only secret is the Upstash token (if you use Upstash). The frontend only knows the public server URL.

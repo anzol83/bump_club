@@ -99,7 +99,7 @@ def walk_out_touch(page):
 
 
 with sync_playwright() as pw:
-    browser = pw.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox"])
+    browser = pw.chromium.launch()
     iphone = {k: v for k, v in pw.devices["iPhone 13"].items() if k != "default_browser_type"}
     c_host = browser.new_context(viewport={"width": 1280, "height": 800})
     c_bob = browser.new_context(viewport={"width": 1280, "height": 800})
@@ -116,7 +116,7 @@ with sync_playwright() as pw:
     check("home explains sessions and rounds", "10, 20 or 30" in body and "rounds" in body)
     check("no leftover elimination-only copy", "Every knockout is a point" not in body and "winning scores nothing" not in body.lower())
     how = host.get_by_test_id("how-to-play").inner_text()
-    for needle, label in (("+3", "1st +3"), ("+2", "2nd +2"), ("+1", "knockout +1"), ("10, 20 or 30", "session lengths"), ("2 minutes", "2-minute AFK"), ("5 minutes", "5-minute reconnect"), ("20 seconds", "20 s host handoff"), ("5 seconds", "5 s between rounds"), ("Joystick", "joystick settings"), ("Music", "audio settings")):
+    for needle, label in (("+3", "1st +3"), ("+2", "2nd +2"), ("+1", "knockout +1"), ("10, 20 or 30", "session lengths"), ("2 minutes", "2-minute AFK"), ("5 minutes", "5-minute reconnect"), ("a minute before someone else takes over", "60 s host handoff"), ("5 seconds", "5 s between rounds"), ("Joystick", "joystick settings"), ("Music", "audio settings")):
         check(f"How to Play covers {label}", needle in how)
     host.screenshot(path=f"{OUT}/s01_home.png", full_page=True)
     ivy.goto(BASE + "/")

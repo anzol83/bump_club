@@ -6,7 +6,7 @@ import { EnterRoomForm } from '../components/EnterRoomForm';
 import { Logo } from '../components/Logo';
 import { GameView } from '../components/room/GameView';
 import { LobbyView } from '../components/room/LobbyView';
-import { hasSessionFor, joinRoom, resumeRoom, useStore } from '../services/roomStore';
+import { hasSessionFor, joinRoom, rejoinSavedSeat, resumeRoom, savedSeatFor, useStore } from '../services/roomStore';
 import { setMusicWanted } from '../services/audio';
 
 const CODE_RE = /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{6}$/;
@@ -19,20 +19,32 @@ export default function RoomPage() {
   const playerId = useStore((s) => s.playerId);
   const kicked = useStore((s) => s.kicked);
   const inThisRoom = room?.code === code && !!playerId;
-  const [status, setStatus] = useState<'checking' | 'needName'>(() => (hasSessionFor(code) ? 'checking' : 'needName'));
+  // checking = this tab's own seat is being resumed silently; offer = this browser holds a seat here
+  // from another tab, rejoined only if the player says it's theirs; needName = join as a new player.
+  const [status, setStatus] = useState<'checking' | 'offer' | 'needName'>(() =>
+    hasSessionFor(code) ? 'checking' : savedSeatFor(code) ? 'offer' : 'needName',
+  );
+  const [saved, setSaved] = useState(() => savedSeatFor(code));
+  const [rejoining, setRejoining] = useState(false);
+  const [rejoinNote, setRejoinNote] = useState<string | null>(null);
   const validCode = CODE_RE.test(code);
 
   // Reclaim a seat after refresh, if this tab has one.
   useEffect(() => {
     if (!validCode || inThisRoom) return;
     if (!hasSessionFor(code)) {
-      setStatus('needName');
+      const seat = savedSeatFor(code);
+      setSaved(seat);
+      setStatus(seat ? 'offer' : 'needName');
       return;
     }
     let cancelled = false;
     setStatus('checking');
     void resumeRoom(code).then((ok) => {
-      if (!cancelled && !ok) setStatus('needName');
+      if (cancelled || ok) return;
+      const seat = savedSeatFor(code);
+      setSaved(seat);
+      setStatus(seat ? 'offer' : 'needName');
     });
     return () => {
       cancelled = true;
@@ -76,8 +88,51 @@ export default function RoomPage() {
     );
   }
 
+  if (status === 'offer' && saved) {
+    const rejoin = async () => {
+      setRejoining(true);
+      setRejoinNote(null);
+      const outcome = await rejoinSavedSeat(code);
+      setRejoining(false);
+      if (outcome === 'unavailable') setRejoinNote('Server did not respond — check your connection and try again');
+      else if (outcome === 'gone') {
+        setSaved(null);
+        setRejoinNote('That seat is no longer available. Pick a name to join again.');
+        setStatus('needName');
+      }
+    };
+    return (
+      <CenteredShell>
+        <p className="text-xs font-semibold tracking-[0.16em] text-muted uppercase">Welcome back</p>
+        <h1 className="mt-2 text-4xl font-black tracking-tight">
+          Room <span className="font-mono tracking-[0.12em] text-accent">{code}</span>
+        </h1>
+        <p className="mt-3 mb-8 text-muted">You were in this room on this device. Rejoin to pick up where you left off.</p>
+        <Button size="lg" className="w-full" onClick={rejoin} disabled={rejoining} data-testid="rejoin-saved-seat">
+          {rejoining ? 'Rejoining…' : `Rejoin as ${saved.name}`}
+        </Button>
+        {rejoinNote && (
+          <p role="alert" className="mt-3 text-sm text-danger">
+            {rejoinNote}
+          </p>
+        )}
+        <Button variant="ghost" className="mt-3 w-full" onClick={() => setStatus('needName')} disabled={rejoining}>
+          Not {saved.name}? Join as someone else
+        </Button>
+        <Link to="/" className="mt-6 inline-block text-sm text-muted hover:text-ink">
+          ← Back to home
+        </Link>
+      </CenteredShell>
+    );
+  }
+
   return (
     <CenteredShell>
+      {rejoinNote && (
+        <p role="alert" className="mb-6 text-sm text-muted">
+          {rejoinNote}
+        </p>
+      )}
       <p className="text-xs font-semibold tracking-[0.16em] text-muted uppercase">You're invited</p>
       <h1 className="mt-2 text-4xl font-black tracking-tight">
         Room <span className="font-mono tracking-[0.12em] text-accent">{code}</span>

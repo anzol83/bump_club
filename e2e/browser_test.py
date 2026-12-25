@@ -158,6 +158,9 @@ with sync_playwright() as pw:
     dup.goto(f"{BASE}/room/{code}")
     dup.evaluate("() => sessionStorage.clear()")
     dup.goto(f"{BASE}/room/{code}")
+    # Same browser as Bob: a new tab offers Bob's saved seat first; picking someone else must still
+    # refuse a name that's taken.
+    dup.get_by_role("button", name="Not Bob? Join as someone else").click()
     dup.get_by_label("Your name").fill("bob")
     dup.get_by_role("button", name="Join room").click()
     dup.wait_for_selector("text=already taken", timeout=5000)

@@ -186,14 +186,21 @@ export class Room {
     const m = this.members.get(playerId);
     if (!m || !tokenMatches(token, m.tokenHash)) return 'Invalid session';
     const wasAway = !m.connected;
+    const wasAfk = m.afk;
+    const now = Date.now();
     if (m.seatTimer) clearTimeout(m.seatTimer);
     m.seatTimer = null;
     m.seatExpiresAt = null;
     m.socketId = socketId;
     m.connected = true;
-    this.engine?.setConnected(m.id, true, Date.now());
+    // Coming back is a deliberate act: the AFK clock restarts now, so time spent away (or
+    // backgrounded) never flags the player AFK the moment they return.
+    m.lastInputAt = now;
+    m.afk = false;
+    this.engine?.setConnected(m.id, true, now);
     this.emptySince = null;
     if (wasAway) this.notice({ type: 'reconnected', id: m.id, name: m.name });
+    else if (wasAfk) this.notice({ type: 'back', id: m.id, name: m.name }); // same seat, newer tab
 
     if (this.originalHostId === m.id) {
       // The real host is back: they take control again.
