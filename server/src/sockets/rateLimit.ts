@@ -20,6 +20,27 @@ export class TokenBucket {
   }
 }
 
+/**
+ * Strikes that drain over time (`perSecond`), so only sustained abuse adds up. A burst of
+ * over-limit messages now and then (a fast tapper, a reconnect) never reaches the limit.
+ */
+export class StrikeCounter {
+  private value = 0;
+  private last = Date.now();
+
+  constructor(private readonly perSecond: number) {}
+
+  add(n = 1): number {
+    const now = Date.now();
+    this.value = Math.max(0, this.value - ((now - this.last) / 1000) * this.perSecond) + n;
+    this.last = now;
+    return this.value;
+  }
+}
+
+/** Strikes drained per second (see StrikeCounter). */
+export const STRIKE_DECAY_PER_SECOND = 1;
+
 /** Per-socket limits. Movement input is chatty by design; room actions are not. */
 export function createLimits() {
   return {
@@ -28,7 +49,12 @@ export function createLimits() {
     action: new TokenBucket(8, 2), // create / join / ready / start / rematch
     ping: new TokenBucket(5, 2),
     active: new TokenBucket(3, 1), // "I'm back" taps
+    /**
+     * Every event together. An honest client peaks around 40/s (input ≤ 30 + heartbeat, dash, taps,
+     * pings, actions), so only a flood gets near this; its overflow is what earns strikes.
+     */
+    any: new TokenBucket(120, 80),
 
-    strikes: 0,
+    strikes: new StrikeCounter(STRIKE_DECAY_PER_SECOND),
   };
 }

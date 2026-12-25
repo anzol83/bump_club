@@ -6,10 +6,13 @@ Measures, per second:
   preview_draws — frames drawn to the preview canvas (its draw() calls setTransform once per frame)
   raf_calls     — requestAnimationFrame calls made by the page (any source)
 
-Needs the server on :3001 and the built client on :4173 (tools/run_e2e.sh does both).
+Needs the server on :3001 and the built client on :4173. It creates 7 rooms within a minute from one
+address, over the production per-client limit of 6, so its server runs with a test-only override:
+MAX_ROOM_CREATES_PER_MINUTE=20 (e2e/run_all.sh does this for this test only).
 """
 import json, os, sys, time
 from playwright.sync_api import sync_playwright
+from browser_launch import launch_chromium
 
 BASE = os.environ.get("BASE", "http://localhost:4173")
 results, errors = [], []
@@ -38,7 +41,14 @@ def to_room(p, name):
     p.get_by_role("button", name="Create room").first.click()
     p.get_by_label("Your name").fill(name)
     p.get_by_role("dialog").get_by_role("button", name="Create room").click()
-    p.wait_for_url("**/room/*")
+    try:
+        p.wait_for_url("**/room/*", timeout=10000)
+    except Exception:
+        if "Too many new rooms" in p.inner_text("body"):
+            print("\nRoom creation was refused by the per-client limit: run this test's server with "
+                  "MAX_ROOM_CREATES_PER_MINUTE=20 (see e2e/run_all.sh).", flush=True)
+            os._exit(2)  # leaving Playwright's sync context from here can hang
+        raise
     p.wait_for_selector("text=Copy invite link")
 
 
@@ -49,7 +59,7 @@ def to_home(p):
 
 
 with sync_playwright() as pw:
-    b = pw.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox"])
+    b = launch_chromium(pw, args=["--no-sandbox"])
 
     print("\nDesktop (preview visible on load)")
     ctx = b.new_context(viewport={"width": 1280, "height": 800})

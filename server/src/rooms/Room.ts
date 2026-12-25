@@ -13,7 +13,11 @@ export interface RoomTimings {
   reconnectGraceMs: number;
   hostHandoffMs: number;
   afkAfterMs: number;
+  /** A lobby with no session started and nobody connected is removed after this (default 120 s). */
+  abandonedLobbyMs?: number;
 }
+
+export const DEFAULT_ABANDONED_LOBBY_MS = 120_000;
 
 export interface Member {
   id: string;
@@ -116,6 +120,11 @@ export class Room {
   private roundInProgress: number | null = null;
   /** Member currently being removed (so round-end logic can count who is really left). */
   private leavingId: string | null = null;
+  /** Client address that created this room (per-client room limits). Not persisted. */
+  creatorKey: string | null = null;
+  /** Called when an abandoned lobby's time is up (the RoomManager deletes the room). */
+  onAbandoned: (() => void) | null = null;
+  private abandonTimer: NodeJS.Timeout | null = null;
   /**
    * Who plays the current round, fixed when it starts. During countdown/playing every other member is
    * spectating: the engine doesn't know them, so they can't move, dash, collide or score.
@@ -200,6 +209,7 @@ export class Room {
       // A session waiting for a second player carries on with the newcomer.
       if (this.phase === 'paused' && this.eligibleForNextRound().length >= 2) this.resumeFromPause();
     }
+    this.checkAbandoned(); // someone joined: an abandoned lobby is wanted again
     this.touch();
     this.broadcastState();
     return { member, token };
@@ -240,6 +250,7 @@ export class Room {
     }
 
     if (this.phase === 'paused' && this.eligibleForNextRound().length >= 2) this.resumeFromPause();
+    this.checkAbandoned(); // someone is back: cancel any pending removal
     this.touch();
     this.broadcastState();
     return m;
@@ -261,6 +272,7 @@ export class Room {
 
     if (this.hostId === m.id) this.startHostRecovery(m.id);
     if (this.connectedCount() === 0) this.emptySince = now;
+    this.checkAbandoned();
     this.broadcastState();
   }
 
@@ -292,8 +304,30 @@ export class Room {
     if (this.session.started && this.phase !== 'results' && this.phase !== 'lobby' && this.members.size < 2) {
       this.finishSession();
     }
+    this.checkAbandoned();
     this.touch();
     this.broadcastState();
+  }
+
+  /**
+   * A lobby where no session has started and nobody is connected is removed after
+   * abandonedLobbyMs (120 s), so abandoned rooms don't hold a room slot for the whole 5-minute
+   * reconnect window. Anyone coming back or joining in time cancels it. Started sessions keep the
+   * full reconnect window for every seat.
+   */
+  checkAbandoned(): void {
+    const abandoned = this.phase === 'lobby' && !this.session.started && this.members.size > 0 && this.connectedCount() === 0;
+    if (!abandoned) {
+      if (this.abandonTimer) clearTimeout(this.abandonTimer);
+      this.abandonTimer = null;
+      return;
+    }
+    if (this.abandonTimer) return;
+    this.abandonTimer = setTimeout(() => {
+      this.abandonTimer = null;
+      const still = this.phase === 'lobby' && !this.session.started && this.connectedCount() === 0;
+      if (still) this.onAbandoned?.();
+    }, this.t.abandonedLobbyMs ?? DEFAULT_ABANDONED_LOBBY_MS);
   }
 
   private memberConnected(id: string): boolean {
@@ -701,6 +735,8 @@ export class Room {
 
   dispose(): void {
     for (const m of this.members.values()) if (m.seatTimer) clearTimeout(m.seatTimer);
+    if (this.abandonTimer) clearTimeout(this.abandonTimer);
+    this.abandonTimer = null;
     this.clearTransition();
     this.clearHostTimer();
     this.members.clear();

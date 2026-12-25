@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import { getSocket, type GameSocket } from './socket';
-import { installLinkCheck, NO_RESPONSE, sendRequest } from './connectionGuards';
+import { installLinkCheck, installServerDropRecovery, NO_RESPONSE, sendRequest } from './connectionGuards';
 import { gameFeed } from '../game/SnapshotBuffer';
 import { clearToasts, pushToast } from './toasts';
 import { createSeatStore, kickEndsSeat } from './seatStore';
@@ -123,6 +123,7 @@ export function initRoomStore(): void {
   socket.io.on('reconnect_attempt', () => set({ connection: 'reconnecting' }));
 
   installLinkCheck(socket);
+  installServerDropRecovery(socket, () => state.room !== null);
   // Keeps a long-held saved seat inside its retention limit (best-effort; see SEAT_TOUCH_MS).
   setInterval(() => touchSeat(), SEAT_TOUCH_MS);
 

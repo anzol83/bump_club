@@ -1,4 +1,6 @@
 import { randomInt } from 'node:crypto';
+import { counters } from '../metrics';
+import { reportError } from '../errors';
 import { TICK_DT } from '../game/constants';
 import type { IO } from '../types/io';
 import { Room, type RoomJSON, type RoomTimings } from './Room';
@@ -41,7 +43,7 @@ export class RoomManager {
     this.sweepTimer = setInterval(() => this.sweep(), SWEEP_INTERVAL_MS);
     this.afkTimer = setInterval(() => {
       const now = Date.now();
-      for (const room of this.rooms.values()) room.checkAfk(now);
+      for (const [code, room] of this.rooms) this.guard(code, 'AFK check', () => room.checkAfk(now));
     }, AFK_CHECK_MS);
   }
 
@@ -75,7 +77,36 @@ export class RoomManager {
 
   private adopt(room: Room): void {
     room.onChange = () => this.schedulePersist();
+    room.onAbandoned = () => {
+      counters.abandonedLobbies++;
+      this.delete(room.code);
+    };
     this.rooms.set(room.code, room);
+    room.checkAbandoned(); // a restored lobby nobody is back in yet
+  }
+
+  /** For metrics: rooms by phase, and how many members are connected and playing a round. */
+  stats(): { total: number; byPhase: Record<string, number>; members: number; connected: number; inRound: number } {
+    const byPhase: Record<string, number> = {};
+    let members = 0;
+    let connected = 0;
+    let inRound = 0;
+    for (const r of this.rooms.values()) {
+      byPhase[r.phase] = (byPhase[r.phase] ?? 0) + 1;
+      for (const m of r.members.values()) {
+        members++;
+        if (m.connected) connected++;
+        if (r.isInRound(m.id)) inRound++;
+      }
+    }
+    return { total: this.rooms.size, byPhase, members, connected, inRound };
+  }
+
+  /** Rooms created from one client address that still exist (per-client limits). */
+  roomsHeldBy(key: string): number {
+    let n = 0;
+    for (const r of this.rooms.values()) if (r.creatorKey === key) n++;
+    return n;
   }
 
   // ---------------------------------------------------------------- persistence
@@ -151,23 +182,49 @@ export class RoomManager {
     const wall = Date.now();
     let steps = 0;
     while (this.accumulator >= TICK_DT && steps < 8) {
-      for (const room of this.rooms.values()) room.tick(wall);
+      for (const [code, room] of this.rooms) this.guard(code, 'tick', () => room.tick(wall));
       this.accumulator -= TICK_DT;
       steps++;
     }
   }
 
+  /**
+   * Run one room's work in isolation: if it throws, only that room is closed (its players are told),
+   * so one bug can't stop every other game on the server.
+   */
+  private guard(code: string, what: string, fn: () => void): void {
+    try {
+      fn();
+    } catch (e) {
+      this.failRoom(code, what, e);
+    }
+  }
+
+  private failRoom(code: string, what: string, err: unknown): void {
+    reportError(`room ${code} (${what})`, err);
+    counters.failedRooms++;
+    try {
+      this.io.to(code).emit('room:kicked', 'This room hit a server error and was closed — please start a new one');
+      this.delete(code);
+    } catch (e) {
+      reportError(`closing room ${code}`, e);
+      this.rooms.delete(code);
+    }
+  }
+
   private sweep(): void {
     const now = Date.now();
-    for (const [code, room] of this.rooms) {
-      const emptyTooLong = room.emptySince !== null && room.connectedCount() === 0 && now - room.emptySince > EMPTY_ROOM_TTL_MS;
-      const idleTooLong = now - room.lastActivity > IDLE_ROOM_TTL_MS;
-      // A room whose players are all disconnected is kept while any seat is still reserved.
-      const seatsHeld = [...room.members.values()].some((m) => !m.connected && (m.seatExpiresAt ?? 0) > now);
-      if (room.size === 0 || (emptyTooLong && !seatsHeld) || idleTooLong) {
-        if (idleTooLong) this.io.to(code).emit('room:kicked', 'Room closed due to inactivity');
-        this.delete(code);
-      }
+    for (const [code, room] of this.rooms) this.guard(code, 'sweep', () => this.sweepRoom(code, room, now));
+  }
+
+  private sweepRoom(code: string, room: Room, now: number): void {
+    const emptyTooLong = room.emptySince !== null && room.connectedCount() === 0 && now - room.emptySince > EMPTY_ROOM_TTL_MS;
+    const idleTooLong = now - room.lastActivity > IDLE_ROOM_TTL_MS;
+    // A room whose players are all disconnected is kept while any seat is still reserved.
+    const seatsHeld = [...room.members.values()].some((m) => !m.connected && (m.seatExpiresAt ?? 0) > now);
+    if (room.size === 0 || (emptyTooLong && !seatsHeld) || idleTooLong) {
+      if (idleTooLong) this.io.to(code).emit('room:kicked', 'Room closed due to inactivity');
+      this.delete(code);
     }
   }
 }

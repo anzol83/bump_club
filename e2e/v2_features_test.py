@@ -6,6 +6,7 @@ Needs the server on :3001 and the built client on BASE (default http://localhost
 """
 import json, math, os, sys, time
 from playwright.sync_api import sync_playwright
+from browser_launch import launch_chromium
 
 BASE = os.environ.get("BASE", "http://localhost:4173")
 OUT = os.environ.get("SHOTS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "shots"))
@@ -220,7 +221,7 @@ def walk_out_keyboard(page):
 
 
 with sync_playwright() as pw:
-    browser = pw.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox"])
+    browser = launch_chromium(pw, args=["--no-sandbox"])
     iphone = {k: v for k, v in pw.devices["iPhone 13"].items() if k != "default_browser_type"}
     pixel = {k: v for k, v in pw.devices["Pixel 7"].items() if k != "default_browser_type"}
 

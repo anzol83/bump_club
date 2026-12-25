@@ -34,6 +34,26 @@ export const config = {
   hostHandoffMs: clamp(int(process.env.HOST_HANDOFF_MS, 60_000), 1_000, 600_000),
   /** No meaningful input for this long → shown as AFK (informational only). */
   afkAfterMs: clamp(int(process.env.AFK_AFTER_MS, 120_000), 2_000, 3_600_000),
+  /** A lobby with no session started and nobody connected is removed after this. */
+  abandonedLobbyMs: clamp(int(process.env.ABANDONED_LOBBY_MS, 120_000), 5_000, 3_600_000),
+  /** A connection that isn't in any room for this long is closed (the client reconnects when used). 0 = never. */
+  idleSocketMs: Math.max(0, int(process.env.IDLE_SOCKET_MS, 300_000)),
+  /** How often a `[metrics]` line is logged. 0 = never. */
+  metricsLogMs: Math.max(0, int(process.env.METRICS_LOG_MS, 60_000)),
+  /** Bearer token for /health?details=1. Empty = details off (plain /health unchanged either way). */
+  metricsToken: process.env.METRICS_TOKEN?.trim() ?? '',
+
+  /** Per-client limits, keyed on the real client address (see sockets/clientLimits.ts). */
+  clientLimits: {
+    enabled: (process.env.CLIENT_LIMITS ?? 'on').trim().toLowerCase() !== 'off',
+    /** Proxies that append to X-Forwarded-For in front of the server. Render: 1 (matches `trust proxy`). */
+    clientIpHeader: (process.env.CLIENT_IP_HEADER ?? 'cf-connecting-ip').trim().toLowerCase(),
+    trustProxyHops: clamp(int(process.env.TRUST_PROXY_HOPS, 2), 0, 5),
+    maxIdleConnections: clamp(int(process.env.MAX_IDLE_CONNECTIONS_PER_CLIENT, 20), 1, 10_000),
+    maxConnections: clamp(int(process.env.MAX_CONNECTIONS_PER_CLIENT, 100), 1, 10_000),
+    maxRoomsHeld: clamp(int(process.env.MAX_ROOMS_PER_CLIENT, 10), 1, 10_000),
+    maxCreatesPerMinute: clamp(int(process.env.MAX_ROOM_CREATES_PER_MINUTE, 6), 1, 10_000),
+  },
 
   /** Where room/session snapshots are kept so a server restart doesn't wipe sessions. */
   sessionStore: (store === 'upstash' || store === 'memory' ? store : 'file') as 'file' | 'upstash' | 'memory',

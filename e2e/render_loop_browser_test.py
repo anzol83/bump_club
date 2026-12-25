@@ -13,6 +13,7 @@ Needs the server on :3001 and the built client on :4173 (tools/run_e2e.sh does b
 """
 import json, os, sys, time
 from playwright.sync_api import sync_playwright
+from browser_launch import launch_chromium
 
 BASE = os.environ.get("BASE", "http://localhost:4173")
 results, errors = [], []
@@ -73,8 +74,8 @@ def walk_out(p):
 
 
 with sync_playwright() as pw:
-    fast = pw.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox", "--disable-frame-rate-limit", "--disable-gpu-vsync"])
-    normal = pw.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox"])
+    fast = launch_chromium(pw, args=["--no-sandbox", "--disable-frame-rate-limit", "--disable-gpu-vsync"])
+    normal = launch_chromium(pw, args=["--no-sandbox"])
     hc = fast.new_context(viewport={"width": 1280, "height": 800})
     gc = normal.new_context(viewport={"width": 1280, "height": 800})
     hc.add_init_script(COUNT)

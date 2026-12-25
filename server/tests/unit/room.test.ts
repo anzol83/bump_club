@@ -670,6 +670,85 @@ test('restart while someone spectates: restored paused, everyone eligible again'
   restored.dispose();
 });
 
+// ------------------------------------------------------------ abandoned lobbies
+
+function watchAbandoned(room: Room) {
+  const box = { count: 0 };
+  room.onAbandoned = () => box.count++;
+  return box;
+}
+
+test('abandoned lobby: nobody connected, no session started → removed after abandonedLobbyMs, not before', async () => {
+  const { room, players } = setup(2, { abandonedLobbyMs: 200 });
+  const gone = watchAbandoned(room);
+  room.handleDisconnect(players[0].member.id, players[0].sock);
+  await sleep(250);
+  assert.equal(gone.count, 0, 'someone is still connected');
+  room.handleDisconnect(players[1].member.id, players[1].sock);
+  await sleep(120);
+  assert.equal(gone.count, 0, 'not before the timeout');
+  await sleep(140);
+  assert.equal(gone.count, 1, 'after it');
+  room.dispose();
+});
+
+test('abandoned lobby: reconnecting or a new player joining before the timeout cancels the removal', async () => {
+  const { room, players } = setup(2, { abandonedLobbyMs: 200 });
+  const gone = watchAbandoned(room);
+  for (const p of players) room.handleDisconnect(p.member.id, p.sock);
+  await sleep(100);
+  room.resume(players[0].member.id, players[0].token, 'back');
+  await sleep(200);
+  assert.equal(gone.count, 0, 'cancelled by a reconnect');
+  room.handleDisconnect(players[0].member.id, 'back');
+  await sleep(100);
+  room.addMember('Newcomer', 'sN');
+  await sleep(200);
+  assert.equal(gone.count, 0, 'cancelled by a join');
+  room.dispose();
+});
+
+test('abandoned lobby: a started session keeps the full reconnect window for every seat (unchanged)', async () => {
+  const { room, players } = setup(2, { abandonedLobbyMs: 150, reconnectGraceMs: 5000 });
+  const gone = watchAbandoned(room);
+  room.start(players[0].member.id, true);
+  for (const p of players) room.handleDisconnect(p.member.id, p.sock);
+  await sleep(300);
+  assert.equal(gone.count, 0);
+  assert.equal(room.members.size, 2, 'seats still held');
+  assert.equal(typeof room.resume(players[1].member.id, players[1].token, 'back'), 'object');
+  room.dispose();
+});
+
+test('abandoned lobby: a session that finished and went back to the lobby follows the lobby rule', async () => {
+  const { room, players } = setup(2, { abandonedLobbyMs: 150 });
+  const gone = watchAbandoned(room);
+  room.start(players[0].member.id, true);
+  for (let r = 0; r < 10; r++) {
+    playRound(room);
+    if (room.phase !== 'results') await sleep(FAST.roundResultsMs + 40);
+  }
+  assert.equal(room.phase, 'results');
+  assert.equal(room.rematch(players[0].member.id), null);
+  assert.equal(room.phase, 'lobby');
+  for (const p of players) room.handleDisconnect(p.member.id, p.sock);
+  await sleep(250);
+  assert.equal(gone.count, 1);
+  room.dispose();
+});
+
+test('abandoned lobby: during results (a session was played) everyone keeps the reconnect window', async () => {
+  const { room, players } = setup(2, { abandonedLobbyMs: 150, reconnectGraceMs: 5000 });
+  const gone = watchAbandoned(room);
+  room.start(players[0].member.id, true);
+  room.removeMember(players[1].member.id); // session ends → results
+  assert.equal(room.phase, 'results');
+  room.handleDisconnect(players[0].member.id, players[0].sock);
+  await sleep(250);
+  assert.equal(gone.count, 0);
+  room.dispose();
+});
+
 test('snapshot → restore after a restart: seats, scores and round progress survive; tokens are hashed', async () => {
   const { room, players, io } = setup(3);
   room.configure(players[0].member.id, 20);

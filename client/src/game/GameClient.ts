@@ -1,4 +1,5 @@
 import { ARENA_START_RADIUS, COLORS, PLAYER_RADIUS } from './constants';
+import { debugStats } from './debugStats';
 import { gameFeed, type InterpPlayer, type InterpState } from './SnapshotBuffer';
 import { traceShape } from './shapes';
 import { sfx } from '../services/audio';
@@ -327,7 +328,11 @@ export class GameClient {
     }
 
     this.updateHud(state, now);
+    const drawStart = debugStats.enabled ? performance.now() : 0;
     this.draw(state, now, dt);
+    if (debugStats.enabled && state?.ph === 'playing') {
+      debugStats.frame(now, performance.now() - drawStart, state.players.some((p) => p.stale));
+    }
   };
 
   private updateHud(state: InterpState | null, now: number): void {

@@ -19,6 +19,7 @@ and restore. Needs a client build pointing at http://localhost:3001 served on :4
 """
 import os, socket, subprocess, sys, threading, time
 from playwright.sync_api import sync_playwright
+from browser_launch import launch_chromium
 
 BASE = os.environ.get("BASE", "http://localhost:4173")
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -126,7 +127,7 @@ time.sleep(1.5)
 proxy = CutProxy()
 try:
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox"])
+        browser = launch_chromium(pw, args=["--no-sandbox"])
         host = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
         guest = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
         for p, n in ((host, "host"), (guest, "guest")):

@@ -1,4 +1,5 @@
 import { INTERP_DELAY_MS } from './constants';
+import { debugStats } from './debugStats';
 import type { GameSocket } from '../services/socket';
 import type { GameEvent, SnapPlayer, Snapshot } from '../types/protocol';
 
@@ -33,6 +34,7 @@ const NO_EVENTS: readonly GameEvent[] = Object.freeze([]);
  */
 class GameFeed {
   private snaps: Snapshot[] = [];
+  private latestAt = 0; // performance.now() when the newest snapshot arrived
   private offset: number | null = null; // serverTime - performance.now()
   private events: TimedEvent[] = [];
   private immediateListeners = new Set<EventListener>();
@@ -64,6 +66,11 @@ class GameFeed {
     return this.snaps[this.snaps.length - 1] ?? null;
   }
 
+  /** Milliseconds since the newest snapshot arrived (null before the first). */
+  latestAgeMs(now = performance.now()): number | null {
+    return this.latest ? now - this.latestAt : null;
+  }
+
   private push(s: Snapshot): void {
     const sample = s.t - performance.now();
     if (this.offset === null || Math.abs(sample - this.offset) > 400) this.offset = sample;
@@ -72,6 +79,8 @@ class GameFeed {
     const last = this.latest;
     if (last && s.t < last.t) return; // out of order
     this.snaps.push(s);
+    this.latestAt = performance.now();
+    debugStats.snapshot(this.latestAt);
     if (this.snaps.length > 40) this.snaps.splice(0, this.snaps.length - 40);
   }
 
@@ -89,6 +98,7 @@ class GameFeed {
     const n = this.snaps.length;
     if (!n || this.offset === null) return null;
     const renderT = now + this.offset - INTERP_DELAY_MS;
+    debugStats.bufferAhead(this.snaps[n - 1].t - renderT);
 
     let a = this.snaps[0];
     let b = this.snaps[0];
