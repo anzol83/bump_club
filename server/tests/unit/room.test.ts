@@ -13,7 +13,11 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 function fakeIO() {
   const sent: Array<{ ev: string; data: unknown }> = [];
   const emitter = { emit: (ev: string, data: unknown) => sent.push({ ev, data }) };
-  const io = { to: () => ({ ...emitter, volatile: emitter }) } as unknown as IO;
+  // `sockets` is the minimum sendSnapshot() needs: one room member with no live connection to inspect.
+  const io = {
+    to: () => ({ ...emitter, volatile: emitter, except: () => emitter }),
+    sockets: { adapter: { rooms: { get: () => new Set(['fake-socket']) } }, sockets: new Map() },
+  } as unknown as IO;
   return {
     io,
     sent,

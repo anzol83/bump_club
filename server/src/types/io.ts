@@ -6,6 +6,8 @@ export interface SocketData {
   roomCode: string | null;
   playerId: string | null;
   limits: ReturnType<typeof createLimits>;
+  /** Game snapshots waiting in this connection's write buffer (see sockets/snapshotDelivery). */
+  snapshotsWaiting?: number;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-empty-object-type
