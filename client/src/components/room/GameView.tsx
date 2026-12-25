@@ -3,6 +3,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { GameClient, type Insets } from '../../game/GameClient';
 import { InputController } from '../../game/InputController';
+import { shouldSendDash } from '../../game/dashGate';
+import { debugStats } from '../../game/debugStats';
+import { DebugOverlay } from './DebugOverlay';
 import { gameFeed } from '../../game/SnapshotBuffer';
 import { JOYSTICK_GEOMETRY } from '../../game/joystick';
 import { useReducedMotion } from '../../hooks/useMediaQuery';
@@ -89,7 +92,17 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
       { reducedMotion, onToast: pushToast },
     );
     clientRef.current = client;
-    const input = new InputController(getSocket(), () => client.localDashFeedback());
+    const input = new InputController(
+      getSocket(),
+      () => client.localDashFeedback(),
+      (lastSentAt, now) =>
+        shouldSendDash({
+          now,
+          lastSentAt,
+          me: gameFeed.latest?.p.find((p) => p.i === playerId) ?? null,
+          snapshotAgeMs: gameFeed.latestAgeMs(now),
+        }),
+    );
     inputRef.current = input;
     setOut(null);
     const unsub = gameFeed.onEvent((e) => {
@@ -209,6 +222,8 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
       </div>
 
       {/* While a results sheet is up, notices sit over the (idle) HUD so they never cover the sheet. */}
+      {debugStats.enabled && <DebugOverlay top={insets.top + 52} />}
+
       <Toasts className="absolute inset-x-0" style={{ top: inRound ? insets.top + 4 : 'max(0.5rem, env(safe-area-inset-top))' }} />
 
       {showTips && inRound && !out && !spectating && (

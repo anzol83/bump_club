@@ -11,6 +11,7 @@ Run the server with AFK_AFTER_MS=6000 for the AFK part (the runner script does t
 """
 import json, math, os, sys, time
 from playwright.sync_api import sync_playwright
+from browser_launch import launch_chromium
 
 BASE = os.environ.get("BASE", "http://localhost:4173")
 OUT = os.environ.get("SHOTS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "shots"))
@@ -99,7 +100,7 @@ def walk_out_touch(page):
 
 
 with sync_playwright() as pw:
-    browser = pw.chromium.launch()
+    browser = launch_chromium(pw)
     iphone = {k: v for k, v in pw.devices["iPhone 13"].items() if k != "default_browser_type"}
     c_host = browser.new_context(viewport={"width": 1280, "height": 800})
     c_bob = browser.new_context(viewport={"width": 1280, "height": 800})

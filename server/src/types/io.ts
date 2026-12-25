@@ -5,6 +5,8 @@ import type { createLimits } from '../sockets/rateLimit';
 export interface SocketData {
   roomCode: string | null;
   playerId: string | null;
+  /** The client's network address as the trusted proxy saw it (per-client limits). */
+  clientKey: string;
   limits: ReturnType<typeof createLimits>;
   /** Game snapshots waiting in this connection's write buffer (see sockets/snapshotDelivery). */
   snapshotsWaiting?: number;

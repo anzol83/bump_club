@@ -1,7 +1,11 @@
 import type { RoomManager } from '../rooms/RoomManager';
+import { counters } from '../metrics';
 import type { Member, Room } from '../rooms/Room';
 import type { JoinSuccess } from '../types/protocol';
 import type { ClientSocket, IO } from '../types/io';
+import { reportError } from '../errors';
+import { ClientLimits, resolveClient } from './clientLimits';
+import type { IncomingMessage } from 'node:http';
 import { createLimits } from './rateLimit';
 import { cleanCode, cleanInput, cleanName, isId, isObject, isToken } from './validation';
 
@@ -11,18 +15,136 @@ function safeAck(ack: unknown): AnyAck {
   return typeof ack === 'function' ? (ack as AnyAck) : () => {};
 }
 
-const MAX_STRIKES = 200;
+/** Strikes (draining at STRIKE_DECAY_PER_SECOND) before a flooding connection is dropped. */
+export const MAX_STRIKES = 200;
 
-export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
+/** Optional wiring: per-client limits and the idle-connection timeout (see config.ts). */
+export interface HandlerOptions {
+  clientLimits?: ClientLimits;
+  /** Close a connection that has been in no room for this long. 0 or unset = never. */
+  idleSocketMs?: number;
+  trustProxyHops?: number;
+  /** Edge header with the client's address (see ClientLimitConfig.clientIpHeader). */
+  clientIpHeader?: string;
+}
+
+/** A raw handshake admitted by the per-client limit, waiting to become a connection. */
+type AdmittedRequest = IncomingMessage & { bumpClient?: { key: string; timer: NodeJS.Timeout } };
+
+export function registerSocketHandlers(io: IO, rooms: RoomManager, opts: HandlerOptions = {}): void {
+  const limits = opts.clientLimits ?? null;
+  const hops = opts.trustProxyHops ?? limits?.cfg.trustProxyHops ?? 2;
+  const ipHeader = opts.clientIpHeader ?? limits?.cfg.clientIpHeader ?? '';
+
+  // The hard per-client ceiling, applied to every raw connection at its handshake, including ones
+  // that never send the Socket.IO connect packet (those would otherwise never reach io.use below).
+  if (limits?.cfg.enabled && io.engine) {
+    const engine = io.engine as unknown as {
+      opts: { allowRequest?: (req: IncomingMessage, cb: (err: string | null | undefined, ok: boolean) => void) => void };
+      on(ev: 'connection', fn: (raw: { request: AdmittedRequest; once(ev: 'close', fn: () => void): void }) => void): void;
+    };
+    const previous = engine.opts.allowRequest;
+    engine.opts.allowRequest = (req: AdmittedRequest, cb) => {
+      const admit = () => {
+        const key = resolveClient(req.headers, req.socket?.remoteAddress ?? '', hops, ipHeader).key;
+        const refused = limits.admitEngine(key);
+        if (refused) {
+          counters.refusedConnections++;
+          return cb(refused, false);
+        }
+        // Released when the connection opens, or after 10 s if the handshake never completes.
+        req.bumpClient = { key, timer: setTimeout(() => limits.engineAbandoned(key), 10_000).unref() };
+        cb(null, true);
+      };
+      if (!previous) return admit();
+      previous(req, (err, ok) => (ok ? admit() : cb(err, false)));
+    };
+    engine.on('connection', (raw) => {
+      const admitted = raw.request.bumpClient;
+      if (!admitted) return;
+      raw.request.bumpClient = undefined;
+      clearTimeout(admitted.timer);
+      limits.engineOpened(admitted.key);
+      raw.once('close', () => limits.engineClosed(admitted.key));
+    });
+  }
+
+  // Per-client connection limit, checked before the connection is accepted.
+  io.use((socket, next) => {
+    const s = socket as ClientSocket;
+    const client = resolveClient(s.handshake.headers, s.handshake.address, hops, ipHeader);
+    s.data.clientKey = client.key;
+    counters.clientIp[client.via]++;
+    if (client.forwardedAgrees === false) counters.clientIpHeaderMismatch++;
+    s.data.roomCode = null;
+    const refused = limits?.refuseConnection(s.data.clientKey);
+    if (refused) {
+      counters.refusedConnections++;
+      return next(new Error(refused));
+    }
+    next();
+  });
+
   io.on('connection', (socket: ClientSocket) => {
+    /**
+     * Every handler runs isolated: an unexpected error is logged, a request still gets an answer,
+     * and the server (and every other room) keeps going.
+     */
+    const on = (event: string, handler: (...args: any[]) => void): void => {
+      (socket.on as (ev: string, fn: (...args: unknown[]) => void) => unknown)(event, (...args: unknown[]) => {
+        try {
+          handler(...args);
+        } catch (e) {
+          reportError(`socket event "${event}"`, e);
+          const ack = args[args.length - 1];
+          if (typeof ack === 'function') ack({ ok: false, error: 'Something went wrong — please try again' });
+        }
+      });
+    };
+
     socket.data.roomCode = null;
     socket.data.playerId = null;
     socket.data.limits = createLimits();
+    limits?.track(socket.data.clientKey, socket);
+    on('disconnect', () => limits?.untrack(socket.data.clientKey, socket));
 
+    // A connection that sits in no room for too long is closed; the client reconnects when it's used.
+    let idleTimer: NodeJS.Timeout | null = null;
+    const armIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = null;
+      if (!opts.idleSocketMs || socket.data.roomCode) return;
+      idleTimer = setTimeout(() => {
+        if (!socket.data.roomCode) socket.disconnect(true);
+      }, opts.idleSocketMs);
+    };
+    armIdleTimer();
+    on('disconnect', () => idleTimer && clearTimeout(idleTimer));
+
+    const strike = (): void => {
+      // Sustained flooding gets the connection dropped (the client reconnects; its seat is held).
+      if (socket.data.limits.strikes.add() > MAX_STRIKES && socket.connected) {
+        counters.floodDisconnects++;
+        socket.disconnect(true);
+      }
+    };
+
+    // Flood guard across every event: overflow is dropped and earns a strike.
+    socket.use((_event, next) => {
+      if (socket.data.limits.any.take()) return next();
+      counters.floodDrops++;
+      strike();
+    });
+
+    /**
+     * Per-event limits. Over-limit gameplay messages (movement, dash, "I'm here", ping) are just
+     * dropped: the game would ignore most of them anyway (a dash during cooldown), and a player
+     * mashing a button must never lose their connection for it. Over-limit room actions earn a strike.
+     */
     const limited = (bucket: 'input' | 'dash' | 'action' | 'ping' | 'active'): boolean => {
       if (socket.data.limits[bucket].take()) return false;
-      // Persistent flooding gets the socket dropped.
-      if (++socket.data.limits.strikes > MAX_STRIKES) socket.disconnect(true);
+      if (bucket === 'action') strike();
+      else counters.gameplayDrops++;
       return true;
     };
 
@@ -37,6 +159,7 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
     const attach = (room: Room, member: Member, token: string): JoinSuccess => {
       socket.data.roomCode = room.code;
       socket.data.playerId = member.id;
+      armIdleTimer(); // in a room now: no idle timeout
       void socket.join(room.code);
       return { room: room.publicState(), playerId: member.id, token };
     };
@@ -49,17 +172,24 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
       void socket.leave(roomCode);
       socket.data.roomCode = null;
       socket.data.playerId = null;
+      armIdleTimer();
       if (!room || !playerId) return;
       if (voluntary) room.removeMember(playerId);
       else room.handleDisconnect(playerId, socket.id);
       rooms.deleteIfEmpty(roomCode);
     };
 
-    socket.on('room:create', (payload, rawAck) => {
+    on('room:create', (payload, rawAck) => {
       const ack = safeAck(rawAck);
       if (limited('action')) return ack({ ok: false, error: 'Slow down a little' });
       const name = isObject(payload) ? cleanName(payload.name) : null;
       if (!name) return ack({ ok: false, error: 'Names must be 1–16 letters, numbers or spaces' });
+      const key = socket.data.clientKey;
+      const refused = limits?.refuseCreate(key, rooms.roomsHeldBy(key));
+      if (refused) {
+        counters.refusedCreates++;
+        return ack({ ok: false, error: refused }); // before leaving the current room
+      }
 
       detach(true);
       const room = rooms.create();
@@ -69,10 +199,12 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
         rooms.delete(room.code);
         return ack({ ok: false, error: added });
       }
+      room.creatorKey = key;
+      limits?.recordCreate(key);
       ack({ ok: true, ...attach(room, added.member, added.token) });
     });
 
-    socket.on('room:join', (payload, rawAck) => {
+    on('room:join', (payload, rawAck) => {
       const ack = safeAck(rawAck);
       if (limited('action')) return ack({ ok: false, error: 'Slow down a little' });
       if (!isObject(payload)) return ack({ ok: false, error: 'Invalid request' });
@@ -94,7 +226,7 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
       ack({ ok: true, ...attach(room, added.member, added.token) });
     });
 
-    socket.on('room:resume', (payload, rawAck) => {
+    on('room:resume', (payload, rawAck) => {
       const ack = safeAck(rawAck);
       if (limited('action')) return ack({ ok: false, error: 'Slow down a little' });
       if (!isObject(payload)) return ack({ ok: false, error: 'Invalid request' });
@@ -123,19 +255,19 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
       ack({ ok: true, ...attach(room, member, payload.token), results: room.results });
     });
 
-    socket.on('room:leave', () => {
+    on('room:leave', () => {
       if (limited('action')) return;
       detach(true);
     });
 
-    socket.on('lobby:ready', (payload) => {
+    on('lobby:ready', (payload) => {
       if (limited('action')) return;
       const ctx = currentRoom();
       if (!ctx || !isObject(payload) || typeof payload.ready !== 'boolean') return;
       ctx.room.setReady(ctx.playerId, payload.ready);
     });
 
-    socket.on('session:configure', (payload, rawAck) => {
+    on('session:configure', (payload, rawAck) => {
       const ack = safeAck(rawAck);
       if (limited('action')) return ack({ ok: false, error: 'Slow down a little' });
       const ctx = currentRoom();
@@ -145,13 +277,13 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
       ack(err ? { ok: false, error: err } : { ok: true });
     });
 
-    socket.on('player:active', () => {
+    on('player:active', () => {
       if (limited('active')) return;
       const ctx = currentRoom();
       if (ctx) ctx.room.markActive(ctx.playerId);
     });
 
-    socket.on('lobby:start', (payload, rawAck) => {
+    on('lobby:start', (payload, rawAck) => {
       const ack = safeAck(rawAck);
       if (limited('action')) return ack({ ok: false, error: 'Slow down a little' });
       const ctx = currentRoom();
@@ -161,7 +293,7 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
       ack(err ? { ok: false, error: err } : { ok: true });
     });
 
-    socket.on('room:rematch', (rawAck) => {
+    on('room:rematch', (rawAck) => {
       const ack = safeAck(rawAck);
       if (limited('action')) return ack({ ok: false, error: 'Slow down a little' });
       const ctx = currentRoom();
@@ -170,7 +302,7 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
       ack(err ? { ok: false, error: err } : { ok: true });
     });
 
-    socket.on('game:input', (payload) => {
+    on('game:input', (payload) => {
       if (limited('input')) return;
       const ctx = currentRoom();
       const input = cleanInput(payload);
@@ -178,19 +310,19 @@ export function registerSocketHandlers(io: IO, rooms: RoomManager): void {
       ctx.room.input(ctx.playerId, input.x, input.y);
     });
 
-    socket.on('game:dash', () => {
+    on('game:dash', () => {
       if (limited('dash')) return;
       const ctx = currentRoom();
       if (!ctx) return;
       ctx.room.dash(ctx.playerId);
     });
 
-    socket.on('net:ping', (rawAck) => {
+    on('net:ping', (rawAck) => {
       if (limited('ping')) return;
       safeAck(rawAck)(Date.now());
     });
 
-    socket.on('disconnect', () => {
+    on('disconnect', () => {
       detach(false);
     });
   });

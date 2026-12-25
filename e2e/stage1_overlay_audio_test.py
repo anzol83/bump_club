@@ -7,6 +7,7 @@ Run against a local build (server :3001, vite preview :4173):
 """
 import os, re, sys, time
 from playwright.sync_api import sync_playwright
+from browser_launch import launch_chromium
 
 BASE = os.environ.get("BASE", "http://localhost:4173")
 results, errors = [], []
@@ -81,7 +82,7 @@ def walk_out(page):
 
 
 with sync_playwright() as pw:
-    browser = pw.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox"])
+    browser = launch_chromium(pw, args=["--no-sandbox"])
     c_host = browser.new_context(viewport={"width": 1280, "height": 800})
     c_guest = browser.new_context(viewport={"width": 1280, "height": 800})
     c_host.add_init_script(COUNT_CTX)

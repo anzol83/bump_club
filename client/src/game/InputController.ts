@@ -30,9 +30,13 @@ export class InputController {
   /** An input change happened while offline and hasn't reached the server yet. */
   private owed = false;
 
+  private lastDashAt = 0;
+
   constructor(
     private readonly socket: GameSocket,
     private readonly onDash: () => void,
+    /** Optional: drop presses the server would certainly ignore (see dashGate.ts). */
+    private readonly canDash?: (lastSentAt: number, now: number) => boolean,
   ) {
     window.addEventListener('keydown', this.handleKeyDown);
     window.addEventListener('keyup', this.handleKeyUp);
@@ -66,6 +70,9 @@ export class InputController {
 
   dash(): void {
     if (!this.enabled) return;
+    const now = performance.now();
+    if (this.canDash && !this.canDash(this.lastDashAt, now)) return;
+    this.lastDashAt = now;
     if (this.socket.connected) this.socket.emit('game:dash'); // never queued: see send()
     this.onDash();
   }

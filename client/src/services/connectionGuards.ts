@@ -122,3 +122,83 @@ export function installLinkCheck(socket: GameSocket): () => void {
     window.removeEventListener('online', checkLink);
   };
 }
+
+/** First retry delay after the server closed our connection while we were in a room. */
+export const SERVER_DROP_RETRY_MS = 1000;
+export const SERVER_DROP_RETRY_MAX_MS = 10_000;
+
+/**
+ * socket.io never reconnects by itself when the *server* closed the connection ("io server
+ * disconnect") or refused it (a busy shared network: too many connections from one address).
+ * The server closes only a flooding connection, or one that sat outside any room for too long.
+ * Bring it back:
+ *  - in a room: retry after 1 s, backing off to 10 s, so the seat (held 5 min) is reclaimed by the
+ *    store's usual 'connect' handler;
+ *  - not in a room: on the player's next tap, key press or return to the tab (any request also
+ *    reconnects on its own, see waitForConnection), so an idle page doesn't hold a connection open.
+ */
+export function installServerDropRecovery(socket: GameSocket, inRoom: () => boolean): () => void {
+  let delay = SERVER_DROP_RETRY_MS;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let waitingForUser = false;
+
+  const reconnect = () => {
+    stopWaitingForUser();
+    if (!socket.connected && !socket.active) socket.connect();
+  };
+  const onUser = () => {
+    if (document.visibilityState !== 'hidden') reconnect();
+  };
+  const waitForUser = () => {
+    if (waitingForUser) return;
+    waitingForUser = true;
+    window.addEventListener('pointerdown', onUser, true);
+    window.addEventListener('keydown', onUser, true);
+    document.addEventListener('visibilitychange', onUser);
+  };
+  const stopWaitingForUser = () => {
+    if (!waitingForUser) return;
+    waitingForUser = false;
+    window.removeEventListener('pointerdown', onUser, true);
+    window.removeEventListener('keydown', onUser, true);
+    document.removeEventListener('visibilitychange', onUser);
+  };
+
+  const onDisconnect = (reason: unknown) => {
+    if (reason !== 'io server disconnect') return; // everything else: socket.io retries itself
+    if (inRoom()) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        reconnect();
+      }, delay);
+      delay = Math.min(SERVER_DROP_RETRY_MAX_MS, delay * 2);
+    } else waitForUser();
+  };
+  // Refused by the server (socket.io leaves it inactive): retry with the same backoff.
+  const onConnectError = () => {
+    if (socket.active || timer) return; // socket.io is retrying by itself
+    timer = setTimeout(() => {
+      timer = null;
+      reconnect();
+    }, delay);
+    delay = Math.min(SERVER_DROP_RETRY_MAX_MS, delay * 2);
+  };
+  const onConnect = () => {
+    delay = SERVER_DROP_RETRY_MS;
+    if (timer) clearTimeout(timer);
+    timer = null;
+    stopWaitingForUser();
+  };
+
+  socket.on('disconnect', onDisconnect);
+  socket.on('connect', onConnect);
+  socket.on('connect_error', onConnectError);
+  return () => {
+    socket.off('disconnect', onDisconnect);
+    socket.off('connect', onConnect);
+    socket.off('connect_error', onConnectError);
+    if (timer) clearTimeout(timer);
+    stopWaitingForUser();
+  };
+}

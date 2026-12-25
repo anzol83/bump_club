@@ -1,4 +1,5 @@
 import type { IO } from '../types/io';
+import { counters } from '../metrics';
 import type { Snapshot } from '../types/protocol';
 
 /**
@@ -42,6 +43,7 @@ export function sendSnapshot(io: IO, roomCode: string, snapshot: Snapshot, opts:
     const waiting = socket.data.snapshotsWaiting ?? 0;
     if (waiting >= limit) {
       skip.push(id);
+      counters.snapshotBacklogSkips++;
       continue;
     }
     socket.data.snapshotsWaiting = waiting + 1; // this snapshot will wait in Engine.IO's write buffer
@@ -53,4 +55,5 @@ export function sendSnapshot(io: IO, roomCode: string, snapshot: Snapshot, opts:
   }
   // One encode for everyone, as before; skipped players are simply left out.
   (skip.length ? io.to(roomCode).except(skip) : io.to(roomCode)).emit('game:snapshot', snapshot);
+  counters.snapshotDeliveries += ids.size - skip.length;
 }

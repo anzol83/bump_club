@@ -1,6 +1,7 @@
 """Real-browser multiplayer test: 2 desktop + 2 mobile (touch) players in one room."""
 import math, os, sys, time, json
 from playwright.sync_api import sync_playwright
+from browser_launch import launch_chromium
 
 BASE = os.environ.get("BASE", "http://localhost:4173")
 OUT = os.environ.get("SHOTS", os.path.join(os.path.dirname(os.path.abspath(__file__)), "shots"))
@@ -36,7 +37,7 @@ def me(page):
     return next((p for p in (s or {}).get("p", []) if p["i"] == pid), None)
 
 with sync_playwright() as pw:
-    browser = pw.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox", "--autoplay-policy=no-user-gesture-required"])
+    browser = launch_chromium(pw, args=["--no-sandbox", "--autoplay-policy=no-user-gesture-required"])
     desk = lambda: browser.new_context(viewport={"width": 1280, "height": 800})
     iphone = pw.devices["iPhone 13"]
     pixel = pw.devices["Pixel 7"]

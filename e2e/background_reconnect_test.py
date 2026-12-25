@@ -32,6 +32,7 @@ Server must run with AFK_AFTER_MS=6000 and default HOST_HANDOFF_MS / RECONNECT_G
 """
 import json, os, re, sys, time
 from playwright.sync_api import sync_playwright
+from browser_launch import launch_chromium
 
 BASE = os.environ.get("BASE", "http://localhost:4173")
 IGNORED_404 = ("/_vercel/insights/",)
@@ -120,7 +121,7 @@ def join(page, code, name):
 
 
 with sync_playwright() as pw:
-    browser = pw.chromium.launch()
+    browser = launch_chromium(pw)
     iphone = pw.devices["iPhone 13"]
     c_host = browser.new_context(viewport={"width": 1280, "height": 800})
     c_bob = browser.new_context(**iphone)  # one phone browser: its tabs share localStorage

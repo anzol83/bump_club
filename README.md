@@ -141,7 +141,7 @@ npm test --prefix client   # settings, audio on/off + AudioContext lifecycle, jo
 - **Integration** (`server/tests/multiplayer.test.ts`): rooms, 2–8 players, input, dash, collisions, eliminations, placement points, 5 s auto-advance, seat held on disconnect, refresh resume, forged tokens, host handoff, arena shrink, two rooms in parallel, duels.
 - **Sessions** (`server/tests/sessions.test.ts`, shortened timers via env): configuration rules over sockets, a complete 10-round session with a refresh between rounds, duplicate tabs, mid-round reconnect, AFK, and a server restart with the file store.
 
-Real-browser tests (Playwright + Chrome; server on :3001, built client on :4173):
+Real-browser tests (Playwright + Chrome; server on :3001, built client on :4173). The simplest way is `bash e2e/run_all.sh`: it builds once, gives each test its own fresh server, and prints which settings each test ran under. Most run under the production defaults; a few use test-only overrides (shorter timers, or a raised room-creation limit for `arena_preview_loop_test`, which opens 7 rooms in a minute from one browser). To run one by hand:
 
 ```bash
 npm run build --prefix server && SESSION_STORE=memory AFK_AFTER_MS=6000 PORT=3001 CLIENT_URL=http://localhost:4173 node server/dist/index.js &
@@ -151,13 +151,14 @@ python e2e/session_browser_test.py   # full 10-round session: lobby, AFK label, 
 python e2e/browser_test.py           # 1v1 + 4 players (2 desktop, iPhone portrait, Pixel landscape), leave/rejoin, refresh, host leaves
 python e2e/v2_features_test.py       # settings, audio, joystick sizes/opacity, multi-touch, rotation, round results on phones
 python e2e/render_loop_browser_test.py  # game canvas: ~60 draws/s while live (also on high-refresh), stops between rounds
-python e2e/arena_preview_loop_test.py   # home-page preview: exactly one animation loop, none left after leaving
+python e2e/arena_preview_loop_test.py   # home-page preview: exactly one animation loop, none left after leaving (server needs MAX_ROOM_CREATES_PER_MINUTE=20)
 python e2e/stage1_overlay_audio_test.py # overlays without backdrop blur; AudioContext suspended when hidden / out of a room
+python e2e/debug_overlay_test.py        # ?debug=1 performance overlay: off by default, live numbers, survives refresh, ?debug=0
 ```
 
 `e2e/connection_reliability_test.py` runs its own server on :3002 behind a TCP proxy on :3001 that it cuts, black-holes and filters (WebSockets blocked, join while offline, network drop mid-round, dead connection after the background). Stop the :3001 server above first, keep the client preview (built for :3001), then `python e2e/connection_reliability_test.py`.
 
-(The scripts expect Chrome at `/usr/bin/google-chrome`. Change `executable_path` or remove it to use Playwright's Chromium.)
+Which browser runs the tests is decided in one place, `e2e/browser_launch.py`: `E2E_BROWSER` if set (a path to Chrome/Chromium, or `bundled` for Playwright's Chromium), otherwise a system Google Chrome or Chromium (macOS: `/Applications/Google Chrome.app`; Linux: `google-chrome`, `google-chrome-stable`, `chromium` or `chromium-browser` on the PATH), otherwise Playwright's bundled Chromium. Each test prints the browser it used. Example: `E2E_BROWSER=bundled bash e2e/run_all.sh`.
 
 ---
 
@@ -223,9 +224,15 @@ git push -u origin main
 | server | `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` | — | from your Upstash database (secret — dashboard only, never commit) |
 | server | `SESSION_STORE_FILE` | leave unset (`./data/sessions.json`) | — |
 | server | `ROUND_RESULTS_MS`, `RECONNECT_GRACE_MS`, `HOST_HANDOFF_MS`, `AFK_AFTER_MS`, `COUNTDOWN_MS` | leave unset (5 s, 5 min, 60 s, 2 min, 3 s) | leave unset |
+| server | `ABANDONED_LOBBY_MS`, `IDLE_SOCKET_MS` | leave unset (2 min, 5 min) | leave unset |
+| server | `CLIENT_LIMITS`, `CLIENT_IP_HEADER`, `TRUST_PROXY_HOPS`, `MAX_ROOMS_PER_CLIENT`, `MAX_ROOM_CREATES_PER_MINUTE`, `MAX_IDLE_CONNECTIONS_PER_CLIENT`, `MAX_CONNECTIONS_PER_CLIENT` | leave unset (on, `cf-connecting-ip`, 2, 10, 6, 20, 100) | leave unset on Render; on a host not behind Cloudflare set `CLIENT_IP_HEADER=` (empty) and its proxy count; see `server/.env.example` |
+| server | `METRICS_LOG_MS` | leave unset (60 s) | leave unset |
+| server | `METRICS_TOKEN` | — | optional: enables `/health?details=1` with `Authorization: Bearer <token>` (secret — dashboard only, never commit) |
 | client | `VITE_SERVER_URL` | `http://localhost:3001` | `https://<your-server-domain>` |
 
-The only secret is the Upstash token (if you use Upstash). The frontend only knows the public server URL.
+The only secrets are the Upstash token (if you use Upstash) and `METRICS_TOKEN` (if set). The frontend only knows the public server URL.
+
+**Monitoring.** The server logs a `[metrics] {…}` line every minute (event-loop delay, CPU, memory, rooms, players, snapshot delivery, refusals, errors). Add `?debug=1` to the game URL on any device to show a frame-rate / snapshot / round-trip overlay for that tab (`?debug=0` hides it).
 
 ## 9. Connect the frontend and backend
 
