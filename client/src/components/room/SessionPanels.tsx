@@ -71,9 +71,13 @@ export function RoundResultsPanel({ room, playerId }: { room: RoomState; playerI
       <p className="mt-2 text-3xl font-black tracking-tight sm:text-4xl">
         {winner ? (last.winnerId === playerId ? 'You win the round' : `${winner.name} wins the round`) : 'No winner this round'}
       </p>
-      {mine && (
+      {mine ? (
         <p className="mt-1 text-sm text-muted" data-testid="my-round">
           You: {ORDINAL[mine.placement - 1]} · <span className="font-bold text-ink">{signed(mine.points)}</span> this round · <span className="font-bold text-accent">{pts(mine.sessionPoints)}</span> total
+        </p>
+      ) : (
+        <p className="mt-1 text-sm text-muted" data-testid="my-round">
+          You watched this round{isLast ? '' : ' · you play the next one'}.
         </p>
       )}
 
@@ -206,6 +210,11 @@ export function FinalResultsPanel({ room, playerId }: { room: RoomState; playerI
         </div>
       )}
       {short && <p className="mt-3 text-sm text-muted">Ended early: not enough players left to keep going.</p>}
+      {!rows.some((r) => r.id === playerId) && (
+        <p className="mt-3 text-sm text-muted" data-testid="joined-late-note">
+          You joined after this session's last round started, so you're not on its leaderboard. You'll play in the next session.
+        </p>
+      )}
 
       {/* Wide screens: table */}
       <div className="mt-6 hidden overflow-x-auto sm:block" data-layout="table">

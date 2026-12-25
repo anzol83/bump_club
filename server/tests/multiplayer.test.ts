@@ -187,7 +187,8 @@ async function main() {
 
     const late = await makeClient('Late');
     const rl = await join(late, code);
-    check('   joining a running match is rejected', !rl.ok && /progress/.test(rl.error ?? ''), rl.error);
+    // Late join is open during a match, but capacity still counts everyone: this room already has 8.
+    check('   joining a full room mid-match is refused; the match carries on', !rl.ok && /full/i.test(rl.error ?? '') && host.state!.players.length === 8 && host.state!.phase === 'playing', rl.error);
 
     // Snapshot rate
     let snaps = 0;
@@ -495,8 +496,13 @@ async function main() {
 
     for (const c of [...others, ninth, late, room2Host, dupeName, forged, ...roomB, d1, ...t]) c.s.disconnect();
   } finally {
-    server.kill('SIGTERM');
+  if (server.exitCode === null && server.signalCode === null) {
+    await new Promise<void>((resolve) => {
+      server.once('exit', () => resolve());
+      server.kill('SIGTERM');
+    });
   }
+}
 
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);

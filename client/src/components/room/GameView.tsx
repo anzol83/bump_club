@@ -1,4 +1,4 @@
-import { LogOut, Skull, Users } from 'lucide-react';
+import { Eye, LogOut, Skull, Users } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { GameClient, type Insets } from '../../game/GameClient';
@@ -61,6 +61,9 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
 
   const inRound = room.phase === 'countdown' || room.phase === 'playing';
   const s = room.session;
+  // The server decides who plays a round. Someone who joined (or came back) after it started watches it.
+  const spectating = inRound && room.players.find((p) => p.id === playerId)?.inRound === false;
+  const finalRound = s.round >= s.rounds;
   const myPoints = s.standings.find((r) => r.id === playerId)?.points ?? 0;
 
   // Reserve screen space for touch controls so they never cover the arena. The reserved band grows
@@ -118,12 +121,12 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
   }, [insets, touch]);
 
   useEffect(() => {
-    inputRef.current?.setEnabled(inRound && !confirmLeave && !settingsOpen);
-  }, [inRound, confirmLeave, settingsOpen]);
+    inputRef.current?.setEnabled(inRound && !spectating && !confirmLeave && !settingsOpen);
+  }, [inRound, spectating, confirmLeave, settingsOpen]);
 
   // Hide the first-round tips once the round is under way, and remember they were seen.
   useEffect(() => {
-    if (!showTips || room.phase === 'countdown') return;
+    if (!showTips || room.phase === 'countdown' || spectating) return; // keep the tips for their first real round
     if (room.phase === 'playing') {
       const t = setTimeout(() => setShowTips(false), 2500);
       try {
@@ -134,7 +137,7 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
       return () => clearTimeout(t);
     }
     setShowTips(false);
-  }, [room.phase, showTips]);
+  }, [room.phase, showTips, spectating]);
 
   // After a menu closes mid-round, hand the keyboard back to the game: otherwise focus returns to the
   // HUD button and the next SPACE (dash) would press that button instead of dashing.
@@ -169,6 +172,12 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
           <span className={`${chip} tracking-[0.08em] text-ink`} data-testid="round-chip" aria-label={`Round ${Math.max(1, s.round)} of ${s.rounds}`}>
             <span className="text-muted">R</span> {Math.max(1, s.round)}/{s.rounds}
           </span>
+          {spectating && (
+            // Wider screens only: a phone's HUD has no room, and the banner below says it there.
+            <span className={`${chip} hidden items-center gap-1.5 tracking-[0.08em] text-accent sm:flex`} data-testid="spectator-chip">
+              <Eye size={13} aria-hidden="true" /> SPECTATING
+            </span>
+          )}
           <span className={`${chip} flex items-center gap-1.5`} title="Players still in">
             <Users size={13} className="text-muted" aria-hidden="true" />
             <span ref={aliveRef} aria-label="Players remaining">
@@ -202,12 +211,24 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
       {/* While a results sheet is up, notices sit over the (idle) HUD so they never cover the sheet. */}
       <Toasts className="absolute inset-x-0" style={{ top: inRound ? insets.top + 4 : 'max(0.5rem, env(safe-area-inset-top))' }} />
 
-      {showTips && inRound && !out && (
+      {showTips && inRound && !out && !spectating && (
         <div className="pointer-events-none absolute inset-x-0 z-20 flex justify-center px-4" style={{ bottom: insets.bottom + 12 }}>
           <div data-testid="first-tips" className="max-w-sm rounded-lg bg-surface/95 px-4 py-3 text-center text-xs leading-relaxed text-muted shadow-lg animate-rise sm:text-sm">
             <p className="font-bold text-ink">{touch ? 'Drag on the left to move · tap BUMP to dash' : 'WASD / arrows to move · SPACE to dash'}</p>
             <p className="mt-1">Dash into people to knock them out. Last one in gets +3, second +2, every knockout +1.</p>
           </div>
+        </div>
+      )}
+
+      {spectating && (
+        <div className="pointer-events-none absolute inset-x-0 z-20 flex justify-center px-4" style={{ bottom: insets.bottom + 8 }}>
+          <p role="status" data-testid="spectator-banner" className="flex max-w-md items-center gap-2 rounded-lg bg-surface/95 px-4 py-2 text-sm font-semibold text-muted animate-rise">
+            <Eye size={15} className="shrink-0 text-accent" aria-hidden="true" />
+            <span>
+              <span className="text-ink">You're spectating</span>
+              {finalRound ? ' — final round of this session. You play in the next one.' : ` — you play from round ${Math.min(s.round + 1, s.rounds)}.`}
+            </span>
+          </p>
         </div>
       )}
 
@@ -224,6 +245,7 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
 
       {touch ? (
         !out &&
+        !spectating &&
         inRound && (
           <TouchControls
             layout={portrait ? 'portrait' : 'landscape'}
@@ -238,7 +260,7 @@ export function GameView({ room, playerId }: { room: RoomState; playerId: string
           />
         )
       ) : (
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex h-11 items-center justify-center gap-5 text-xs text-muted">
+        <div className={`pointer-events-none absolute inset-x-0 bottom-0 z-10 flex h-11 items-center justify-center gap-5 text-xs text-muted ${spectating ? 'invisible' : ''}`}>
           <span>
             <kbd className="font-mono text-ink">WASD</kbd> / <kbd className="font-mono text-ink">←↑↓→</kbd> move
           </span>

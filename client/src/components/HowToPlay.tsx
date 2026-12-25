@@ -40,6 +40,7 @@ const SECTIONS: Array<{ title: string; items: Array<[string, string]> }> = [
     items: [
       ['Other tabs are fine', 'Switching tabs or apps does not take you out of the room. Your character just stands still, and can still be bumped.'],
       ['AFK', 'No input for 2 minutes and you are marked AFK next to your name. It is only a label: move or tap to clear it. You are never kicked for it.'],
+      ['Joining late', 'You can join while a session is running. If a round is on, you watch it as a spectator and play from the next round. Your points count from the rounds you play.'],
       ['Lost connection', 'Your seat and points are held for 5 minutes. Reopen the page (or just wait) and you are back in. If the host drops, they get a minute before someone else takes over, and get control back when they return.'],
     ],
   },

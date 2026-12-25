@@ -137,7 +137,7 @@ export default function RoomPage() {
       <h1 className="mt-2 text-4xl font-black tracking-tight">
         Room <span className="font-mono tracking-[0.12em] text-accent">{code}</span>
       </h1>
-      <p className="mt-3 mb-8 text-muted">Pick a name and jump into the lobby.</p>
+      <p className="mt-3 mb-8 text-muted">Pick a name and jump in. If a round is already running, you'll watch it and play from the next one.</p>
       <EnterRoomForm
         mode="join"
         fixedCode={code}

@@ -114,6 +114,13 @@ export class Session {
     return this.records.has(id);
   }
 
+  /** A name already on this session's board (case-insensitive), including players who left. */
+  hasName(name: string): boolean {
+    const lower = name.toLocaleLowerCase();
+    for (const r of this.records.values()) if (r.name.toLocaleLowerCase() === lower) return true;
+    return false;
+  }
+
   /** Seat gone for good: points stay on the board, marked as left. */
   markLeft(id: string): void {
     const r = this.records.get(id);
